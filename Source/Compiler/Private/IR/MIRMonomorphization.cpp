@@ -346,9 +346,7 @@ bool lowerPrimitiveTraitMethod(MIRStmtCall &call, size_t sep, std::optional<MIRS
         }
         else if (auto ref = std::dynamic_pointer_cast<ReferenceType>(place->type))
         {
-            // `&i8` is the language's C-string spelling: Display prints the text.
-            auto base = std::dynamic_pointer_cast<PrimitiveType>(ref->getBaseType());
-            if (!base || base->getPrimKind() != PrimitiveType::PrimKind::I8)
+            if (!ref->isCStr())
                 return false;
             entry = "__show_str";
         }

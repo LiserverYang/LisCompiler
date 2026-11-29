@@ -391,6 +391,7 @@ void HIRBuilder::visit(GlobalVarDef *node)
     result->position = node->position;
     result->length = node->length;
     result->name = internalName(currentModule_, node->name);
+    result->namePosition = node->namePosition;
     result->isGlobal = true;
     // Globals are mutable (the grammar has no `mut` keyword for them, but
     // assignment to a global is the only shared-mutable-state mechanism).
@@ -566,6 +567,7 @@ void HIRBuilder::visit(DeclStmt *node)
     result->position = node->position;
     result->length = node->length;
     result->name = node->name;
+    result->namePosition = node->namePosition;
     result->isMutable = node->isMutable;
     result->isGlobal = false;
 

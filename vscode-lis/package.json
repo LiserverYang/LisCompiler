@@ -1,8 +1,8 @@
 {
   "name": "lis-lang",
   "displayName": "Lis Language Support",
-  "description": "Lis language support: syntax highlighting, diagnostics, go-to-definition, hover and completion via the lisls language server.",
-  "version": "0.1.0",
+  "description": "Lis language support: syntax highlighting, diagnostics, go-to-definition, hover, completion and inlay type hints.",
+  "version": "0.1.2",
   "publisher": "liserve-yang",
   "license": "MIT",
   "engines": {
@@ -12,6 +12,9 @@
     "Programming Languages"
   ],
   "main": "./out/extension.js",
+  "activationEvents": [
+    "onLanguage:lis"
+  ],
   "contributes": {
     "languages": [
       {

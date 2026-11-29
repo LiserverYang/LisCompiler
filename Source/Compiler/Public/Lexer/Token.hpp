@@ -58,6 +58,7 @@ enum class TokenCode
     CHAR,  // "char"
     VOID,  // "void"
     NEVER, // "never" (uninhabited: the return type of a diverging call)
+    CSTR,  // "CStr" (borrowed NUL-terminated bytes)
 
     /* Literal */
     BOOLEAN_TRUE,   // "true"
@@ -119,9 +120,7 @@ const size_t KEYWORDS_LENGTH = (size_t)TokenCode::BOOLEAN_FALSE - (size_t)TokenC
 
 // The length of all type keywords
 const size_t TYPE_KEYWORD_BEGIN = (size_t)TokenCode::I8;
-// NEVER is the last type keyword — parseType accepts the whole range, so `never`
-// is writable as a return type (`fn f() -> never`).
-const size_t TYPE_KEYWORD_END = (size_t)TokenCode::NEVER;
+const size_t TYPE_KEYWORD_END = (size_t)TokenCode::CSTR;
 
 // The procedure keyword list
 const std::array<std::string, KEYWORDS_LENGTH> keywords = {
@@ -158,6 +157,7 @@ const std::array<std::string, KEYWORDS_LENGTH> keywords = {
     "char",
     "void",
     "never",
+    "CStr",
     "true",
     "false"};
 

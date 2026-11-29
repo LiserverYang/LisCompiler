@@ -53,6 +53,7 @@ TypeContext::TypeContext()
     primitives[PrimitiveType::PrimKind::CHAR] = std::make_shared<PrimitiveType>(PrimitiveType::PrimKind::CHAR);
     primitives[PrimitiveType::PrimKind::VOID] = std::make_shared<PrimitiveType>(PrimitiveType::PrimKind::VOID);
     primitives[PrimitiveType::PrimKind::NEVER] = std::make_shared<PrimitiveType>(PrimitiveType::PrimKind::NEVER);
+    cStr = std::make_shared<ReferenceType>(getPrimitive(PrimitiveType::PrimKind::I8), false, true);
 }
 
 std::shared_ptr<PrimitiveType> TypeContext::getPrimitive(PrimitiveType::PrimKind kind)
@@ -433,7 +434,7 @@ std::shared_ptr<Type> TypeContext::substitute(
     case Type::Kind::Reference:
     {
         auto r = std::static_pointer_cast<ReferenceType>(ty);
-        return getReference(substitute(r->getBaseType(), subst, strict), r->isMutableRef());
+        return r->isCStr() ? getCStr() : getReference(substitute(r->getBaseType(), subst, strict), r->isMutableRef());
     }
     case Type::Kind::Pointer:
     {

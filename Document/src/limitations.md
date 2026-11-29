@@ -32,11 +32,11 @@
 
 ### 语义面
 
-- **panic / never 类型**：**已实现**。内置 `panic(&i8) -> never` 写 stderr 后
+- **panic / never 类型**：**已实现**。内置 `panic(CStr) -> never` 写 stderr 后
   `abort()`；`never` 是 bottom 类型，可用作函数返回类型与变量类型（读取 `never` 变量是
   错误），`Option::unwrap` / `expect` 已提供（见[内置函数](./builtins.md)、[标准库](./stdlib.md)）。
   数组越界仍用 libc `abort()`。
-- **引用模式匹配**（`match &opt`）：未实现。
+- **引用模式匹配**：`match &opt` 与 `match &mut opt` 已实现，见[模式匹配](./match.md)。
 - **返回借用会被追踪**：`to_cstr`/`at_ref`/`at_mut`/`get_ref` 的返回借用绑定到接收者，
   owner 被 move、或容器被扩容（`push` 会 `__free` 旧缓冲）都直接报错。剩下的边界是**穿过解引用**
   的借用（标准库内部的 `self.field.at(i)`），见[借用检查](./borrow.md)。
@@ -77,8 +77,8 @@
     看不到与调用方变量的联系；
   - `*p = v`、`p.f = v` 和 `(*p).f = v` 会在覆盖前析构旧值。标准库裸指针下标仍可用于
     写入未初始化的缓冲区，这类写入不会自动析构目标位置。
-- **`&i8` 的 `==` 是内容比较**：两个 `&i8` 按 C 串比较，因此它们必须指向以 NUL
-  结尾的缓冲；`&i8` 若来自 `&单个i8变量`，比较会读到缓冲之外。`<`/`>` 不支持（用 `str_cmp`）。
+- **C 字符串边界**：字面量和 `String::to_cstr()` 产生 `CStr`。`==`、`str_len`、
+  `str_cmp` 的 C 串路径只接受 `CStr`。需要保留 NUL 后面的字节时用 `String` 的长度语义。
 - **比较类 operator trait 的接收者是引用**（**破坏性变更**）：`PartialEq`/`PartialOrd`
   声明为 `fn eq(self: &Self, other: &Self) -> bool`，实现必须写 `&Self`；按值签名的旧实现
   会在 trait 一致性检查里报「param 2 type mismatch」。算术类 trait（`Add` 等）仍按值。
@@ -103,7 +103,7 @@
 
 ### 语义取舍（保守关闭，防误报）
 
-- 悬垂返回检查对无法判定来源的引用（Unknown）放行（漏报不误报）。
+- 返回借用来源无法证明时会报 E4007。多个借用参数的返回来源目前没有显式标注方式。
 - 借用检查对复杂索引/解引用链保守（见[借用检查](./borrow.md)的已知边界）。
 - OOM 不检查（`malloc` 失败即运行时崩溃）。
 
@@ -117,7 +117,7 @@
 - **整数字面量**：已按[词法章节](./lexical.md)检查目标位宽并拒绝越界。整数字面量尚无类型后缀，
   复合表达式也没有通用的期望类型推断。
 - **`print` 按值收参数**：非 Copy 值（`String` 等）会被**移动**，`print(s); print(s);` 是
-  use-after-move。临时办法是打印 `s.to_cstr()`（`&i8` 是 Copy）。正解是给引用加
+  use-after-move。打印 NUL 之前的文本可以用 `s.to_cstr()`（`CStr` 是 Copy）。可考虑给引用加
   "共享引用转发其指涉类型的 `Display`" 规则（或按引用收参 + 调用点自动取引用）。
 - **没有 `to_string<T: Display>`**：格式化仍走内建 `to_string_i32/i64/f64/bool/char`
   （`malloc+sprintf`）。等 Display 有了 sink 版本（`fn fmt(self: &Self, out: &mut String)`）
@@ -195,7 +195,7 @@
    按值传聚合体**也已落地**（Win64 / SysV 的平台 ABI 适配 + C 侧差分矩阵），线程与重入契约写在
    [FFI](./ffi.md) 里。**仍未做**：C++ 的类/方法/异常（目前只能按修饰名调用自由函数）。
 7. **String 增强**：格式化/拼接。
-8. **引用模式 D4**：`match &opt`。
+8. **引用模式**：`match &opt` 和 `match &mut opt` 已完成。
 9. ~~**一元运算符**（`-`/`!`/`~`）、**复合赋值**（`+=` 等）、**`for` 默认借用**、
    **`let ... else`**~~：**已完成**。剩下的：`Neg`/`Not`（一元运算符重载）、
    复合赋值用于重载类型、数组的 `iter()`。

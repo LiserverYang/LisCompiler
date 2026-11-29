@@ -12,8 +12,8 @@ parameters         = [ parameter ("," parameter)* ["," "..."] ]
 </grammar>
 
 ```lis
-extern "C" fn strlen(s: &i8) -> i64;                  // 名字既是 Lis 名也是 C 符号名
-extern "C" fn snprintf(buf: &mut i8, n: i64, fmt: &i8, ...) -> i32;   // C 变参
+extern "C" fn strlen(s: CStr) -> i64;                  // 名字既是 Lis 名也是 C 符号名
+extern "C" fn snprintf(buf: &mut i8, n: i64, fmt: CStr, ...) -> i32;   // C 变参
 
 #[link_name = "exp"] extern "C" fn cExp(x: f64) -> f64;   // Lis 名 ≠ C 符号名
 fn exp(x: f64) -> f64 { ret cExp(x); }
@@ -42,7 +42,7 @@ fn exp(x: f64) -> f64 { ret cExp(x); }
 | `void` | ✅（仅返回） | 「不返回东西」 |
 | `&T` / `&mut T` | ✅ | 下降为指针；**借用检查保证调用期间有效** |
 | `*T` / `*mut T` | ✅ | 没有任何生命周期保证，所有权须自己讲清 |
-| `&i8` | ✅ | 本语言的 C 串 |
+| `CStr` | ✅ | 以只读字符指针传递，缓冲区以 NUL 结尾 |
 | `bool`（标量） | ✅ | 按 C 的 `_Bool` 传：声明用 i8，调用点 zext/trunc（一位 vs 一字节的差异关在这里） |
 | `bool` 作为 `#[repr(C)]` 字段 | ❌ | 结构体里一字节的差会挪动后面每个字段；存 i8 |
 | `char` | ❌ | Lis 的 char 是 32 位，C 的是一字节；显式 `c as i8` |
@@ -84,7 +84,8 @@ let back = String::from_raw(p, 5, 6);   // 收养回来（len 字节 + NUL，cap
   留着旧指针就会二次释放。
 - 收养的 Vec：存活区间是 `[0, len)`，析构时按 T 自己的析构函数释放元素——`Vec<String>`
   从 C 回来也能正确清理。
-- 没有任何检查：指针必须来自 Lis 分配（或 C 为这个目的分配的块）。
+- 调用 `from_raw` 需要 `--allow-ffi`。调用者保证指针来自 Lis 分配或兼容的 C 分配，
+  并保证长度、容量以及字符串的 NUL 终止字节有效。
   `__alloc` 就是 malloc，C 直接 `free()` 也能工作；但**推荐** `lis_free`
   （`impt ffi` 的导出符号），这样分配器留在边界之内，将来换实现不破 ABI。
 
@@ -129,7 +130,7 @@ qsort(&mut xs[0], 6 as i64, 4 as i64, cmp);
 
 ## 变参
 
-`...` 之后只能传 **i32 / i64 / f64 / 指针 / &i8**：C 的默认实参提升会把 `i8`/`i16` 变成
+`...` 之后可传 **i32 / i64 / f64 / 指针 / CStr**。C 的默认实参提升会把 `i8`/`i16` 变成
 `int`、`f32` 变成 `double`，所以这两种在 `...` 里被**拒绝**并要求显式 `as`。
 调用点只对固定形参做类型检查，变参部分逐个过白名单；数量上要求 ≥ 固定形参个数。
 
@@ -141,7 +142,7 @@ qsort(&mut xs[0], 6 as i64, 4 as i64, cmp);
 ## 例子
 
 ```lis
-extern "C" fn strlen(s: &i8) -> i64;
+extern "C" fn strlen(s: CStr) -> i64;
 extern "C" fn fmod(x: f64, y: f64) -> f64;
 
 fn main() -> i32 {

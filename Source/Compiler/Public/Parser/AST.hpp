@@ -328,6 +328,7 @@ class GlobalVarDef : public ASTNode
 public:
     bool isMove;
     std::string name;
+    SourcePosition namePosition;
     std::optional<std::unique_ptr<TypeNode>> type;
     std::unique_ptr<Expr> initValue;
 
@@ -402,6 +403,7 @@ class DeclStmt : public Stmt
 public:
     bool isMutable;
     std::string name;
+    SourcePosition namePosition;
     std::optional<std::unique_ptr<TypeNode>> type;
     std::optional<std::unique_ptr<Expr>> initValue;
 

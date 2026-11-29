@@ -26,7 +26,7 @@ enum Result<T, E>
 // ── unwrap / expect: the panicking accessors ─────────────────────────────────
 //
 // Both consume the result (by-value `self`) and return the Ok payload; on `Err`
-// they call `panic(&i8)`, whose type is `never` (bottom), so the `Err` arm
+// they call `panic(CStr)`, whose type is `never` (bottom), so the `Err` arm
 // produces no value and the method still type-checks as returning `T`.
 impl Result
 {
@@ -42,7 +42,7 @@ impl Result
     }
 
     // Like `unwrap`, but aborts with the caller-supplied message.
-    fn expect(self, msg: &i8) -> T
+    fn expect(self, msg: CStr) -> T
     {
         match self {
             Ok(v) => { ret v; },

@@ -1127,7 +1127,7 @@ TEST_F(RuntimeTest, NeverFunctionDiverges)
 // panic takes a &i8, so a never function can forward its own parameter.
 TEST_F(RuntimeTest, NeverFunctionForwardsItsMessage)
 {
-    expectPanic("fn die(m: &i8) -> never { panic(m); }\n"
+    expectPanic("fn die(m: CStr) -> never { panic(m); }\n"
                 "fn main() -> i32 { die(\"via a param\"); ret 0; }",
         "panicked: via a param");
 }

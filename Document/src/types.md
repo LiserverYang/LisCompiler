@@ -57,8 +57,8 @@ let q = a[0];        // 再复制一次，a 仍然可用
 
 `never` 是**没有任何值的类型**（bottom）。它的用途是描述「不会正常返回」的计算：
 
-- 内置 `panic(&i8) -> never`（见[内置函数](./builtins.md)）。
-- 用户可以显式把函数返回类型写成 `never`：`fn die(m: &i8) -> never { panic(m); }`。
+- 内置 `panic(CStr) -> never`（见[内置函数](./builtins.md)）。
+- 用户可以显式把函数返回类型写成 `never`，例如 `fn die(m: CStr) -> never { panic(m); }`。
 - **兼容性**：`never` 类型的表达式可以出现在任何期望类型的位置，因为它不可能产生一个
   类型不符的值。已覆盖的位置：`ret`、实参、match 臂、`let` 初始化器、赋值、数组元素。
   反向不成立（其它类型不能当作 `never`）。除 `never` 之外没有放宽任何检查。
@@ -100,6 +100,13 @@ reference_type = "&" ["mut"] type
 | `*mut T` | `*T` | 丢弃可变性 |
 
 反向（`&T` 传给期望 `&mut T` 的参数、`*T` 当作引用）被拒绝。
+
+## C 字符串借用
+
+`CStr` 是以 NUL 结尾的共享字节借用，可以复制。字面量来自静态存储，`String::to_cstr()`
+返回的借用随接收者的生命周期。需要 C 字符串的接口使用 `CStr`，例如
+`fn show_name(name: CStr) { print(name); }`。旧接口若只读一个字节，可以继续接收 `&i8`。
+普通引用无法构造 `CStr`。标准库内部的 `__cstr` 要求调用者保证终止字节和缓冲区有效。
 
 ## 裸指针类型
 

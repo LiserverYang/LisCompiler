@@ -80,16 +80,6 @@ fn flush()
     __flush();
 }
 
-// A `String` prints as its text; `print(&i8)` (the primitive case) does the
-// actual writing, so there is no second copy of the string here.
-impl Display for String
-{
-    fn show(self: &Self)
-    {
-        print(self.to_cstr());
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Input
 // ─────────────────────────────────────────────────────────────────────────────

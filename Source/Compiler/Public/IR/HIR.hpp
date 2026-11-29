@@ -452,7 +452,8 @@ class HIRVarDecl : public HIRStmt
 {
 public:
     std::string name;
-    HIRRawType rawType; // set by HIRBuilder (if explicit)
+    SourcePosition namePosition; // empty for compiler-generated bindings
+    HIRRawType rawType;          // set by HIRBuilder (if explicit)
     bool hasExplicitType = false;
     std::shared_ptr<Type> type; // filled by HIRSemanticAnalyzer
     std::optional<std::unique_ptr<HIRExpr>> init;

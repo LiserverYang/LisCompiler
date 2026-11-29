@@ -15,9 +15,7 @@
 // with `s.push_char(c)` / `s.push_str(...)`, and index it safely with
 // `s.index(i)` (returns `Option<char>`).
 //
-// References RETURNED by methods (`to_cstr`) borrow the receiver and dangle
-// once the owner is moved/dropped — the compiler doesn't track return borrows
-// yet, so keep the owner alive for as long as the `&i8` is used.
+// The CStr returned by to_cstr borrows the receiver.
 //
 // OOM: `__alloc` (libc malloc) returning null is NOT checked — the language
 // has no error handling, so an allocation failure aborts inside the runtime
@@ -30,6 +28,7 @@ impt drop { Drop };
 impt option { Option };
 impt math { PartialEq, PartialOrd, Ord };
 impt hash { Hash };
+impt fmt { Display };
 
 struct String
 {
@@ -61,26 +60,18 @@ impl String
     }
 
     // Copy the C string literal `s` into a fresh heap String.
-    fn from_lit(s: &i8) -> String
+    fn from_lit(s: CStr) -> String
     {
-        let n = __strlen(s);
+        let n = str_len(s);
         let data = __alloc(n + 1);
         __memcpy(data, s, n + 1);
         ret String { data: data, len: n, cap: n + 1 };
     }
 
-    // The buffer pointer as an immutable C string (for print_str / passing out).
-    //
-    // DANGER: the returned reference BORROWS the receiver's lifetime. It stays
-    // valid only while the String that owns the buffer is alive — after the
-    // owner is moved or dropped (`drop(s)` / reassigned), the pointer dangles.
-    // The compiler does not track return-value borrows yet, so this is on the
-    // caller: do not use the returned `&i8` past the owner's lifetime.
-    fn to_cstr(self: &String) -> &i8
+    // Borrow the NUL-terminated buffer for C string operations.
+    fn to_cstr(self: &String) -> CStr
     {
-        // `__deref` is the audited bridge from the raw buffer to a borrow; the
-        // implicit coercions only ever go the other way (`&T` → `*T`).
-        ret __deref(self.data);
+        ret __cstr(self.data);
     }
 
     // Append one character. Grows the buffer (double capacity) when full; the
@@ -107,9 +98,9 @@ impl String
     }
 
     // Append the C string `other` (including its null terminator).
-    fn push_str(self: &mut String, other: &i8)
+    fn push_str(self: &mut String, other: CStr)
     {
-        let on = __strlen(other);
+        let on = str_len(other);
         if (self.len + on) >= self.cap {
             let new_cap = (self.len + on) * 2;
             let new_data = __alloc(new_cap);
@@ -149,6 +140,20 @@ impl String
     fn cap(self: &String) -> i32
     {
         ret self.cap;
+    }
+
+    // Lexicographic byte order. The length includes any embedded NUL bytes.
+    fn compare(self: &String, other: &String) -> i32
+    {
+        let mut i = 0;
+        while i < self.len && i < other.len
+        {
+            let a = (self.data[i] as i32) & 255;
+            let b = (other.data[i] as i32) & 255;
+            if a != b { ret a - b; }
+            i = i + 1;
+        }
+        ret self.len - other.len;
     }
 
     // ── ownership transfer ──────────────────────────────────────
@@ -192,20 +197,24 @@ impl Drop for String
     }
 }
 
-// Comparison: CONTENT, through the C-string builtin `str_cmp`. The receivers are
-// references (the traits declare `&Self`), so `a == b` borrows both strings
-// instead of moving them — with a by-value receiver the operator would have
-// consumed the operands and released both buffers.
+impl Display for String
+{
+    fn show(self: &Self)
+    {
+        __write(self.data, self.len);
+    }
+}
+
 impl PartialEq for String
 {
     fn eq(self: &Self, other: &Self) -> bool
     {
-        ret str_cmp(self.to_cstr(), other.to_cstr()) == 0;
+        ret self.compare(other) == 0;
     }
 
     fn ne(self: &Self, other: &Self) -> bool
     {
-        ret str_cmp(self.to_cstr(), other.to_cstr()) != 0;
+        ret self.compare(other) != 0;
     }
 }
 
@@ -213,22 +222,22 @@ impl PartialOrd for String
 {
     fn lt(self: &Self, other: &Self) -> bool
     {
-        ret str_cmp(self.to_cstr(), other.to_cstr()) < 0;
+        ret self.compare(other) < 0;
     }
 
     fn gt(self: &Self, other: &Self) -> bool
     {
-        ret str_cmp(self.to_cstr(), other.to_cstr()) > 0;
+        ret self.compare(other) > 0;
     }
 
     fn le(self: &Self, other: &Self) -> bool
     {
-        ret str_cmp(self.to_cstr(), other.to_cstr()) <= 0;
+        ret self.compare(other) <= 0;
     }
 
     fn ge(self: &Self, other: &Self) -> bool
     {
-        ret str_cmp(self.to_cstr(), other.to_cstr()) >= 0;
+        ret self.compare(other) >= 0;
     }
 }
 

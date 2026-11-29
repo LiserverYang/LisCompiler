@@ -65,6 +65,7 @@ inline BuiltinCategory classifyBuiltin(const std::string &name)
     static const std::unordered_set<std::string> ptr = {
         "__deref",
         "__deref_mut",
+        "__cstr",
     };
     static const std::unordered_set<std::string> toString = {
         "to_string_i32",

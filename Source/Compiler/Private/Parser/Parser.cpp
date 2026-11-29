@@ -458,23 +458,33 @@ void Parser::loadModule(const std::string &canonical)
         if (c == '.') c = '/';
     relative += ".lis";
 
-    std::string foundPath;
+    fs::path foundFile;
     for (const auto &dir : context->searchPaths)
     {
         fs::path candidate = fs::path(dir) / fs::path(relative);
         if (fs::exists(candidate))
         {
-            foundPath = candidate.string();
+            foundFile = std::move(candidate);
             break;
         }
     }
 
-    if (foundPath.empty())
+    if (foundFile.empty())
     {
         context->loadingModules.erase(canonical);
         logError(currentToken(), "cannot find module '" + canonical + "'", E_UndefinedIdentifier);
         return;
     }
+
+    // Open the filesystem path itself so Windows can use its native wide path.
+    std::ifstream file(foundFile);
+    if (!file)
+    {
+        context->loadingModules.erase(canonical);
+        logError(currentToken(), "cannot read module '" + canonical + "'", E_UndefinedIdentifier);
+        return;
+    }
+    const std::string foundPath = foundFile.string();
 
     // Save/restore the single-slot file fields AND the token stream (mirrors
     // CompilePipeline's stdlib preload). The token stream MUST be saved: the
@@ -485,7 +495,6 @@ void Parser::loadModule(const std::string &canonical)
     std::string savedFileValue = context->fileValue;
     TokenStream savedStream = std::move(context->tokenStream);
 
-    std::ifstream file(foundPath);
     std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     context->filePath = foundPath;
     context->fileValue = content;
@@ -879,7 +888,9 @@ std::unique_ptr<GlobalVarDef> Parser::parseGlobalVariableDefinition()
 
     auto var = std::make_unique<GlobalVarDef>();
     var->isMove = match(TokenCode::MOVE);
-    var->name = consume(TokenCode::IDENTIFIER, "expect variable name", E_ExpectAnIdentifier).value;
+    const auto name = consume(TokenCode::IDENTIFIER, "expect variable name", E_ExpectAnIdentifier);
+    var->name = name.value;
+    var->namePosition = name.position;
 
     recorder.bindNode(var.get());
 
@@ -1649,7 +1660,9 @@ std::unique_ptr<DeclStmt> Parser::parseDeclarationStatement()
     auto decl = std::make_unique<DeclStmt>();
 
     decl->isMutable = match(TokenCode::MUT);
-    decl->name = consume(TokenCode::IDENTIFIER, "expected an identifier as the variable name", E_ExpectAnIdentifier).value;
+    const auto name = consume(TokenCode::IDENTIFIER, "expected an identifier as the variable name", E_ExpectAnIdentifier);
+    decl->name = name.value;
+    decl->namePosition = name.position;
 
     recorder.bindNode(decl.get());
 

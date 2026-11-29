@@ -1,0 +1,26 @@
+impt hashmap { HashMap };
+impt io { print, println };
+impt option { Option };
+impt string { String };
+
+fn count_word(counts: &mut HashMap<String, i32>, word: String)
+{
+    let mut existing = counts.get_mut(&word);
+    match &mut existing
+    {
+        Some(slot) => { **slot += 1; ret; },
+        None => {},
+    }
+    counts.insert(word, 1);
+}
+
+fn print_counts(counts: &HashMap<String, i32>)
+{
+    for entry in move counts.iter()
+    {
+        entry.key.show();
+        print("\t");
+        print(*entry.value);
+        println();
+    }
+}

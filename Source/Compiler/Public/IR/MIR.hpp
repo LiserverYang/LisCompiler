@@ -228,6 +228,7 @@ struct MIRStmtCall
     /// declares it with the signature of the callee place's FunctionType — not a
     /// module function, not an indirect call through a loaded pointer.
     bool isExtern = false;
+    bool isIndirect = false;
 };
 
 struct MIRStmtDrop

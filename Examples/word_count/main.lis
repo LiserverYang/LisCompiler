@@ -1,0 +1,22 @@
+// Read whitespace-separated words from stdin and print their counts.
+// HashMap's iteration order is unspecified.
+impt hashmap { HashMap };
+impt io { try_read_word };
+impt option { Option };
+impt string { String };
+impt tally { count_word, print_counts };
+
+fn main() -> i32
+{
+    let mut counts = HashMap<String, i32>::new();
+    while true
+    {
+        match try_read_word()
+        {
+            Some(word) => { count_word(&mut counts, word); },
+            None => { break; },
+        }
+    }
+    print_counts(&counts);
+    ret 0;
+}

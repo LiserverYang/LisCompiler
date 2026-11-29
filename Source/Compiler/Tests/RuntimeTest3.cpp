@@ -1805,7 +1805,7 @@ TEST_F(RuntimeTest, UninferredGenericArgumentInCallRejected)
 TEST_F(RuntimeTest, PanicArgumentTypeIsChecked)
 {
     expectCompileFail("fn main() -> i32 { panic(42); ret 0; }",
-        "builtin 'panic' expects an argument of type '&int8'");
+        "builtin 'panic' expects an argument of type 'CStr'");
 }
 
 // void is a no-value type: a void-typed binding could never be read.
@@ -2165,8 +2165,7 @@ TEST_F(RuntimeTest, StringLiteralInequalityComparesContent)
 TEST_F(RuntimeTest, ReadLineComparesEqualByContentNotAddress)
 {
     // read_line now hands back an owned String; the two sides hold different
-    // buffers, and == compares the TEXT (String's PartialEq goes through str_cmp),
-    // not the addresses.
+    // buffers; equality compares their bytes.
     expectOutputWithInput("fn main() -> i32 { let line = read_line();"
                           " if line == String::from_lit(\"hi\") { print(\"same\"); } else { print(\"diff\"); } ret 0; }",
         "hi\n",
@@ -2183,6 +2182,65 @@ TEST_F(RuntimeTest, StrCmpBuiltinOrdersByContent)
 {
     expectRun("fn main() -> i32 { if str_cmp(\"a\", \"b\") < 0 { ret 1; } ret 0; }", 1);
     expectRun("fn main() -> i32 { if str_cmp(\"b\", \"b\") == 0 { ret 1; } ret 0; }", 1);
+}
+
+TEST_F(RuntimeTest, CStringOperationsRequireTerminatedBytes)
+{
+    expectCompileFail("fn length(p: &i8) -> i32 { ret str_len(p); }", "expects a CStr argument");
+    expectCompileFail("fn equal(p: &i8, q: &i8) -> bool { ret p == q; }", "cannot be applied to type");
+    expectCompileFail("fn make(p: &i8) -> CStr { ret p as CStr; }", "cannot cast");
+    expectCompileFail("fn make(p: *mut i8) -> CStr { ret __cstr(p); }", "can only be used inside the standard library");
+    expectCompileFail("fn take(p: *mut i8) -> String { ret String::from_raw(p, 1, 2); }", "requires --allow-ffi");
+    expectRun("fn name() -> CStr { ret \"Lis\"; } fn main() -> i32 { ret str_len(name()); }", 3);
+}
+
+TEST_F(RuntimeTest, StringComparesAndPrintsEmbeddedNul)
+{
+    expectOutput("fn main() -> i32 {"
+                 " let mut a = String::from_lit(\"a\"); a.push_char('\\0'); a.push_char('b');"
+                 " let mut b = String::from_lit(\"a\"); b.push_char('\\0'); b.push_char('c');"
+                 " if a == b || a >= b { ret 1; } print(a); ret 0; }",
+        std::string("a\0b", 3),
+        0);
+}
+
+TEST_F(RuntimeTest, SharedMatchBorrowsAndLeavesPayloadOwnedByEnum)
+{
+    expectOutput("fn main() -> i32 {"
+                 " let o = Option::Some(String::from_lit(\"Lis\"));"
+                 " let n = match &o { Some(s) => s.len(), None => 0, };"
+                 " match o { Some(s) => { print(s); }, None => {} } ret n; }",
+        "Lis",
+        3);
+}
+
+TEST_F(RuntimeTest, MutableMatchUpdatesOnlyActivePayload)
+{
+    expectRun("fn main() -> i32 { let mut o = Option::Some(1);"
+              " match &mut o { Some(n) => { *n = 7; }, None => {} }"
+              " ret o.unwrap(); }",
+        7);
+}
+
+TEST_F(RuntimeTest, BorrowedMatchPreservesNestedReferenceMutability)
+{
+    expectRun("fn main() -> i32 { let mut x = 1; let mut o = Option::Some(&mut x);"
+              " match &mut o { Some(n) => { **n += 6; }, None => {} } ret x; }",
+        7);
+    expectCompileFail("fn main() -> i32 { let mut x = 1; let o = Option::Some(&mut x);"
+                      " match &o { Some(n) => { **n = 7; }, None => {} } ret x; }",
+        "through a shared reference");
+}
+
+TEST_F(RuntimeTest, ReferenceMatchKeepsOwnerBorrowed)
+{
+    expectCompileFail("fn main() -> i32 { let mut o = Option::Some(1);"
+                      " match &mut o { Some(n) => { o = Option::Some(2); print(*n); }, None => {} }"
+                      " ret 0; }",
+        "borrow");
+    expectCompileFail("fn pick() -> &i32 { let o = Option::Some(1);"
+                      " match &o { Some(n) => { ret n; }, None => { panic(\"none\"); } } }",
+        "does not live long enough");
 }
 
 TEST_F(RuntimeTest, StringRelationalOperatorsStillRejected)

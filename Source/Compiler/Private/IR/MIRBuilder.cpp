@@ -1366,11 +1366,20 @@ void MIRBuilder::buildIf(HIRIf *ifStmt)
 
 MIRPlace MIRBuilder::buildMatch(HIRMatch *match)
 {
-    // 1. Evaluate the scrutinee into an owned temp (an owned enum is moved).
-    MIRPlace mval = makeTempPlace(match->scrutinee->type);
-    emitAssign(mval, MIRRValueUse{exprToOperand(match->scrutinee.get())});
-
-    auto enumTy = std::dynamic_pointer_cast<CustomType>(match->scrutinee->type);
+    auto borrowed = std::dynamic_pointer_cast<ReferenceType>(match->scrutinee->type);
+    MIRPlace mval;
+    if (borrowed)
+    {
+        mval = buildExpr(match->scrutinee.get());
+        mval.projections.push_back(Projection{.kind = ProjectionKind::Deref});
+        mval.type = borrowed->getBaseType();
+    }
+    else
+    {
+        mval = makeTempPlace(match->scrutinee->type);
+        emitAssign(mval, MIRRValueUse{exprToOperand(match->scrutinee.get())});
+    }
+    auto enumTy = std::static_pointer_cast<CustomType>(mval.type);
     const auto &variants = enumTy->getVariants();
 
     // A value match (`let y = match ...`) writes each arm's tail value into a
@@ -1481,17 +1490,26 @@ MIRPlace MIRBuilder::buildMatch(HIRMatch *match)
             MIRPlace bindPlace = localPlace(idx);
             MIRPlace payload = mval;
             payload.projections.push_back(Projection{ProjectionKind::Field, arm.variantName + "_" + std::to_string(i), 0});
-            payload.type = ty;
-            if (!ty->needsDrop())
-                emitAssign(bindPlace, MIRRValueUse{MIROperand(MIRCopy{payload})});
+            if (borrowed)
+            {
+                payload.type = std::static_pointer_cast<ReferenceType>(ty)->getBaseType();
+                emitAssign(bindPlace, MIRRValueRef{.place = std::move(payload), .isMut = borrowed->isMutableRef()}, /*isDeclaration=*/true);
+            }
+            else if (ty->isCopyable())
+            {
+                payload.type = ty;
+                emitAssign(bindPlace, MIRRValueUse{MIROperand(MIRCopy{payload})}, /*isDeclaration=*/true);
+            }
             else
             {
-                ownedLocalsStack_.back().push_back(localPlace(idx));
+                payload.type = ty;
+                if (ty->needsDrop())
+                    ownedLocalsStack_.back().push_back(localPlace(idx));
                 // Transfer the payload through placeToOperand() rather than
                 // building MIRMove by hand: it is the single place that decides
                 // Copy vs Move AND records the transfer, so the ownership
                 // bookkeeping cannot drift from the emitted operand.
-                emitAssign(bindPlace, MIRRValueUse{placeToOperand(std::move(payload))});
+                emitAssign(bindPlace, MIRRValueUse{placeToOperand(std::move(payload))}, /*isDeclaration=*/true);
             }
         }
 
@@ -1508,12 +1526,15 @@ MIRPlace MIRBuilder::buildMatch(HIRMatch *match)
         // drop runs exactly once per early exit.)
         // The wildcard arm below still drops the whole enum EXPLICITLY through
         // emit(MIRStmtDrop), which this bookkeeping deliberately does not gate.
-        movedLocals_.insert(mval.index);
-        partiallyMovedFields_.erase(mval.index);
+        if (!borrowed)
+        {
+            movedLocals_.insert(mval.index);
+            partiallyMovedFields_.erase(mval.index);
+        }
 
         // A wildcard arm over a possibly non-Copy enum releases the active
         // payload via the whole-enum tag-aware drop glue.
-        if (arm.isWildcard && enumHasNonCopy)
+        if (!borrowed && arm.isWildcard && enumHasNonCopy)
         {
             emit(MIRStmtDrop{.place = mval});
             movedLocals_.insert(mval.index);
@@ -1564,8 +1585,11 @@ MIRPlace MIRBuilder::buildMatch(HIRMatch *match)
     // scope-end drop is skipped (payloads are owned by the bindings or were
     // dropped by the wildcard arm's glue).
     switchTo(doneId);
-    movedLocals_.insert(mval.index);
-    partiallyMovedFields_.erase(mval.index);
+    if (!borrowed)
+    {
+        movedLocals_.insert(mval.index);
+        partiallyMovedFields_.erase(mval.index);
+    }
 
     return resultSlot;
 }
@@ -2114,10 +2138,13 @@ MIRPlace MIRBuilder::buildCast(HIRCast *cast)
 {
     MIROperand operand = exprToOperand(cast->expr.get());
     MIRPlace tmp = makeTempPlace(cast->targetType);
-    emitAssign(tmp, MIRRValueCast{
-                        .operand = std::move(operand),
-                        .targetType = cast->targetType,
-                    });
+    if (cast->expr->type->isPointerLike() && cast->targetType->isPointerLike())
+        emitAssign(tmp, MIRRValueUse{std::move(operand)});
+    else
+        emitAssign(tmp, MIRRValueCast{
+                            .operand = std::move(operand),
+                            .targetType = cast->targetType,
+                        });
     return tmp;
 }
 
@@ -2318,10 +2345,13 @@ MIRPlace MIRBuilder::buildCall(HIRCall *call)
     // 2. Lower the callee expression to a place / name.
     std::string funcName;
     bool calleeIsExtern = false;
+    bool calleeIsIndirect = true;
     MIROperand calleeOp = [&]() -> MIROperand
     {
         if (auto *nameRef = dynamic_cast<HIRNameRef *>(call->callee.get()))
         {
+            calleeIsIndirect = varMap_.contains(nameRef->name)
+                               || (nameRef->symbol && nameRef->symbol->kind == SymbolKind::GlobalVar);
             // An extern "C" callee is a C SYMBOL: the backend must declare it
             // with the callee's signature — never look for a Lis definition,
             // never call through a loaded function pointer, never monomorphize.
@@ -2349,8 +2379,7 @@ MIRPlace MIRBuilder::buildCall(HIRCall *call)
     if (funcName == "assert")
     {
         auto voidTy = context->typeContext->getPrimitive(PrimitiveType::PrimKind::VOID);
-        auto i8PtrTy = context->typeContext->getReference(
-            context->typeContext->getPrimitive(PrimitiveType::PrimKind::I8), false);
+        auto i8PtrTy = context->typeContext->getCStr();
 
         // The condition itself may have diverged (`assert(panic("x"))`), which
         // sealed this block: nothing to assert, everything after is dead. This
@@ -2398,7 +2427,8 @@ MIRPlace MIRBuilder::buildCall(HIRCall *call)
         .funcName = funcName,
         .args = std::move(args),
         .genericParams = std::move(call->typedGenericParams),
-        .isExtern = calleeIsExtern});
+        .isExtern = calleeIsExtern,
+        .isIndirect = calleeIsIndirect});
 
     // 5. A call whose return type is `never` (today: the `panic` builtin) does
     //    not return to its caller — seal the block so everything after it is
@@ -2448,17 +2478,8 @@ MIRPlace MIRBuilder::buildMemberAccess(HIRMemberAccess *ma)
 MIRPlace MIRBuilder::buildDeref(HIRDeref *d)
 {
     MIRPlace base = buildExpr(d->operand.get());
-
-    while (base.type && base.type->isPointerLike())
-    {
-        base.projections.push_back(Projection{.kind = ProjectionKind::Deref});
-        base.type = base.type->getKind() == Type::Kind::Reference
-                        ? std::static_pointer_cast<ReferenceType>(base.type)->getBaseType()
-                        : std::static_pointer_cast<PointerType>(base.type)->getBaseType();
-    }
-
-    // The resolved type wins so the place matches what sema checked.
-    if (d->type) base.type = d->type;
+    base.projections.push_back(Projection{.kind = ProjectionKind::Deref});
+    base.type = d->type;
     return base;
 }
 

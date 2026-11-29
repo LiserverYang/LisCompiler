@@ -44,8 +44,12 @@ lis 语言融合了 Rust 的所有权与生命周期模型，以及 C++ 风格�
 的返回借用绑定到接收者；非入口函数 `internal` linkage、`&mut` 形参 `noalias`）。
 
 **下一步**（详见 `Document/src/limitations.md` 的路线图）：`Vec::with_capacity`/`reserve`、数组的
-非 Copy 元素、引用模式 `match &opt`、`Neg`/`Not` 一元运算符重载、复合赋值用于重载类型、
+非 Copy 元素、`Neg`/`Not` 一元运算符重载、复合赋值用于重载类型、
 String 的格式化/拼接。**明确不做**：与 LLVM 重叠的各类优化 pass（见 `Document/src/optimization.md`）。
+
+多文件示例 [word_count](Examples/word_count/main.lis) 从标准输入读取词语，用 `HashMap<String, i32>`
+计数，并用 `match &mut` 更新查找结果。每行输出词语和计数，顺序由哈希表决定。
+字符串字面量使用 `CStr`，`String` 按长度比较和输出，详见[类型](Document/src/types.md)。
 
 ## lis compiler 编译器
 

@@ -24,7 +24,7 @@ enum Option<T>
 // ── unwrap / expect: the panicking accessors ─────────────────────────────────
 //
 // Both consume the option (by-value `self`) and return the payload; on `None`
-// they call the compiler builtin `panic(&i8)`, which writes the message to
+// they call the compiler builtin `panic(CStr)`, which writes the message to
 // stderr and aborts the process. `panic` returns `never` (the uninhabited
 // type), so the `None` arm produces no value and the method still type-checks
 // as returning `T` — that is what makes these implementable without an
@@ -48,7 +48,7 @@ impl Option
     // Like `unwrap`, but aborts with the caller-supplied message.
     //
     //     o.expect("the config value must be present")
-    fn expect(self, msg: &i8) -> T
+    fn expect(self, msg: CStr) -> T
     {
         match self {
             Some(v) => { ret v; },

@@ -42,13 +42,9 @@ bool typesCompatible(const std::shared_ptr<Type> &expected, const std::shared_pt
     if (actual->getKind() == Type::Kind::Primitive
         && std::static_pointer_cast<PrimitiveType>(actual)->getPrimKind() == PrimitiveType::PrimKind::NEVER)
         return true;
-    auto ce = std::dynamic_pointer_cast<CustomType>(expected);
-    auto ca = std::dynamic_pointer_cast<CustomType>(actual);
-    if (ce && ca && ce->getOriginName() == ca->getOriginName())
-        return true;
     auto re = std::dynamic_pointer_cast<ReferenceType>(expected);
     auto ra = std::dynamic_pointer_cast<ReferenceType>(actual);
-    if (re && ra && !re->isMutableRef() && ra->isMutableRef()
+    if (re && ra && !re->isCStr() && !re->isMutableRef() && (ra->isMutableRef() || ra->isCStr())
         && re->getBaseType()->equals(ra->getBaseType()))
         return true;
 
@@ -303,7 +299,8 @@ HIRSemanticAnalyzer::resolveType(const HIRRawType &raw, HIRNode &errorNode)
     }
     else if (raw.isPrimitive)
     {
-        base = context->typeContext->getPrimitive(PrimitiveType::getKind(raw.name));
+        base = raw.name == "CStr" ? std::shared_ptr<Type>(context->typeContext->getCStr())
+                                  : context->typeContext->getPrimitive(PrimitiveType::getKind(raw.name));
     }
     else
     {
@@ -714,8 +711,7 @@ std::shared_ptr<Type> HIRSemanticAnalyzer::bestEffortGlobalType(HIRVarDecl *decl
             case HIRLiteral::Kind::Bool: ty = context->typeContext->getPrimitive(PrimitiveType::PrimKind::BOOL); break;
             case HIRLiteral::Kind::Char: ty = context->typeContext->getPrimitive(PrimitiveType::PrimKind::CHAR); break;
             case HIRLiteral::Kind::String:
-                ty = context->typeContext->getReference(
-                    context->typeContext->getPrimitive(PrimitiveType::PrimKind::I8), false);
+                ty = context->typeContext->getCStr();
                 break;
             }
         }
@@ -959,8 +955,7 @@ std::shared_ptr<Type> HIRSemanticAnalyzer::bestEffortRetType(HIRExpr *expr,
         case HIRLiteral::Kind::Bool: return context->typeContext->getPrimitive(PrimitiveType::PrimKind::BOOL);
         case HIRLiteral::Kind::Char: return context->typeContext->getPrimitive(PrimitiveType::PrimKind::CHAR);
         case HIRLiteral::Kind::String:
-            return context->typeContext->getReference(
-                context->typeContext->getPrimitive(PrimitiveType::PrimKind::I8), false);
+            return context->typeContext->getCStr();
         }
     }
     else if (auto *ref = dynamic_cast<HIRNameRef *>(expr))
@@ -2002,8 +1997,8 @@ void HIRSemanticAnalyzer::visit(HIRTrait *node)
         if (isHash)
             seed(PrimitiveType::PrimKind::I32);
 
-        // Display: every primitive prints itself, and so does '&i8',
-        // the language's C-string spelling. A primitive cannot carry a method
+        // Display: every primitive prints itself, and so does CStr.
+        // A primitive cannot carry a method
         // body, so the implementation is a backend lowering keyed by the concrete
         // type (see the __show_* retarget in MIRMonomorphization); this seed is
         // what makes the Display BOUND satisfiable at a call site.
@@ -2018,12 +2013,9 @@ void HIRSemanticAnalyzer::visit(HIRTrait *node)
             seed(PrimitiveType::PrimKind::BOOL);
             seed(PrimitiveType::PrimKind::CHAR);
 
-            // '&i8' is a REFERENCE type: it is interned by TypeContext and carries
-            // its own implTrait, so seeding it here is enough for print("hi").
-            auto i8RefTy = context->typeContext->getReference(
-                context->typeContext->getPrimitive(PrimitiveType::PrimKind::I8), false);
-            if (!i8RefTy->implementsTrait("Display"))
-                i8RefTy->implTrait.push_back(traitTy);
+            auto cStr = context->typeContext->getCStr();
+            if (!cStr->implementsTrait("Display"))
+                cStr->implTrait.push_back(traitTy);
         }
     }
 
@@ -2613,16 +2605,16 @@ void HIRSemanticAnalyzer::checkCallArgs(
         const std::shared_ptr<Type> &paramTy = params[i + paramOffset];
         analyzeExpr(args[i].get(), paramTy);
 
-        // A context-free generic value (`get(Option::None)` where the parameter
-        // is Option<i32>) keeps the type DEFINITION; explain the real problem
-        // instead of a bare mismatch (and instead of letting a generic-param
-        // field reach codegen). Only where monomorphization will NOT repair it:
-        // a monomorphized call carries typedGenericParams, and
-        // MIRMonomorphization rewrites both the argument operand AND its carrier
-        // local from the definition to the instantiation (that is why
-        // `unwrap_or(Option::None, 0)` works).
-        if (explainUninferredGeneric && call.typedGenericParams.empty() && paramTy
-            && args[i]->type && isUninferredGenericDefinition(paramTy, args[i]->type))
+        // A generic call can infer its parameters from the other arguments.
+        // Apply that known type to a unit constructor such as Option::None.
+        const bool uninferred = paramTy && args[i]->type && isUninferredGenericDefinition(paramTy, args[i]->type);
+        auto *variant = dynamic_cast<HIRVariantInit *>(args[i].get());
+        if (uninferred && !call.typedGenericParams.empty() && variant && variant->args.empty())
+        {
+            variant->type = paramTy;
+            variant->typedGenericParams = std::static_pointer_cast<CustomType>(paramTy)->getGenericArgs();
+        }
+        else if (explainUninferredGeneric && uninferred)
             log(*args[i], "cannot infer the generic argument(s) of '" + displayName(std::static_pointer_cast<CustomType>(args[i]->type)->getOriginName()) + "'; write them explicitly (e.g. 'Option<i32>::None').");
         else if (!typesCompatible(paramTy, args[i]->type))
             log(*args[i], "argument type mismatch.");
@@ -3065,8 +3057,8 @@ void HIRSemanticAnalyzer::visit(HIRMatch *node)
     if (!node->scrutinee->type)
         return;
 
-    // The scrutinee must be an owned ENUM (reference matching is a later stage).
-    auto enumTy = std::dynamic_pointer_cast<CustomType>(node->scrutinee->type);
+    auto borrowed = std::dynamic_pointer_cast<ReferenceType>(node->scrutinee->type);
+    auto enumTy = std::dynamic_pointer_cast<CustomType>(borrowed ? borrowed->getBaseType() : node->scrutinee->type);
     if (!enumTy || !enumTy->isEnum())
     {
         log(*node, "match scrutinee must be an enum (got '" + node->scrutinee->type->toString() + "')", E_MatchOnNonEnum);
@@ -3128,12 +3120,11 @@ void HIRSemanticAnalyzer::visit(HIRMatch *node)
                 }
                 else
                 {
-                    // Bind each pattern variable to its (instantiated) payload type.
-                    // Non-Copy payloads are MOVED out of the scrutinee temp by
-                    // buildMatch; the per-arm owned frame drops them exactly once.
                     for (size_t i = 0; i < arm.bindings.size(); ++i)
                     {
                         auto payloadTy = variant->payloadTypes[i];
+                        if (borrowed)
+                            payloadTy = context->typeContext->getReference(payloadTy, borrowed->isMutableRef());
                         arm.bindings[i].second = payloadTy; // fill the resolved type
                         auto sym = std::make_unique<Symbol>();
                         sym->kind = SymbolKind::LocalVar;
@@ -3375,21 +3366,7 @@ void HIRSemanticAnalyzer::visit(HIRLiteral *node)
         node->type = context->typeContext->getPrimitive(PrimitiveType::PrimKind::BOOL);
         break;
     case HIRLiteral::Kind::String:
-        // No proper string type yet. Model a string literal as a raw pointer
-        // to i8 — codegen already emits a GlobalStringPtr (i8*) for it. This
-        // avoids a null type crashing the MIR/LLVM stages. Warn once, not per
-        // literal (string-heavy code would otherwise flood the output).
-        node->type = context->typeContext->getReference(
-            context->typeContext->getPrimitive(PrimitiveType::PrimKind::I8),
-            /*isMutable=*/false);
-        static bool warned = false;
-        if (!warned)
-        {
-            warned = true;
-            log(*node, "string literals are modelled as &i8 (raw string pointer); a proper string type is not implemented yet.",
-                /*errorId=*/1,
-                Logger::LogLevel::WARNING);
-        }
+        node->type = context->typeContext->getCStr();
         break;
     case HIRLiteral::Kind::Char:
         node->type = context->typeContext->getPrimitive(PrimitiveType::PrimKind::CHAR);
@@ -3726,28 +3703,16 @@ void HIRSemanticAnalyzer::visit(HIRBinaryOp *node)
     analyzeExpr(node->right.get());
 
     // ── `&i8 == &i8` / `!=`: CONTENT comparison ──────────────────────────────
-    // `&i8` is how this language spells a C string, so comparing two of them
-    // compares the text. It has to be recognised before the general operator
-    // rules: a reference is not a valid operand for them, and `&i8 == &i8` used
-    // to be rejected with "operator '==' cannot be applied to type '&i8'".
-    // Lowered as `str_cmp(a, b) == 0` (see MIRBuilder::buildBinaryOp).
+    // CStr equality compares the terminated byte sequences.
     if (node->opKind == HIRBinaryOp::OpKind::Eq || node->opKind == HIRBinaryOp::OpKind::Ne)
     {
-        auto isCStr = [](const std::shared_ptr<Type> &ty)
+        auto cStr = context->typeContext->getCStr();
+        if (cStr->equals(node->left->type) && cStr->equals(node->right->type))
         {
-            auto ref = std::dynamic_pointer_cast<ReferenceType>(ty);
-            if (!ref) return false;
-            auto base = std::dynamic_pointer_cast<PrimitiveType>(ref->getBaseType());
-            return base && base->getPrimKind() == PrimitiveType::PrimKind::I8;
-        };
-        if (isCStr(node->left->type) && isCStr(node->right->type))
-        {
-            auto i8PtrTy = context->typeContext->getReference(
-                context->typeContext->getPrimitive(PrimitiveType::PrimKind::I8), false);
             node->isStrCompare = true;
             node->operatorMethodName = "str_cmp";
             node->operatorMethodType = context->typeContext->getFunction(
-                {i8PtrTy, i8PtrTy},
+                {cStr, cStr},
                 context->typeContext->getPrimitive(PrimitiveType::PrimKind::I32));
             node->type = context->typeContext->getPrimitive(PrimitiveType::PrimKind::BOOL);
             return;
@@ -3920,6 +3885,13 @@ void HIRSemanticAnalyzer::visit(HIRCast *node)
     if (fromType->equals(node->targetType))
     {
         log(*node, "useless cast from '" + fromType->toString() + "' to '" + node->targetType->toString() + "'.", 1, Logger::LogLevel::INFO);
+        return;
+    }
+    if (fromType->getKind() != Type::Kind::Primitive)
+    {
+        if (!fromType->isPointerLike() || !node->targetType->isPointerLike()
+            || !typesCompatible(node->targetType, fromType))
+            log(*node, "cannot cast '" + fromType->toString() + "' to '" + node->targetType->toString() + "'.");
         return;
     }
 
@@ -4657,6 +4629,11 @@ bool HIRSemanticAnalyzer::handlePtrBuiltin(HIRCall *node, const std::string &nam
         log(*node->args[0], "builtin '__deref_mut' expects a '*mut T' argument (a '*T' cannot produce a mutable reference).");
         bad = true;
     }
+    else if (name == "__cstr" && !pt->getBaseType()->equals(context->typeContext->getPrimitive(PrimitiveType::PrimKind::I8)))
+    {
+        log(*node->args[0], "builtin '__cstr' expects a raw pointer to i8.");
+        bad = true;
+    }
     if (bad)
     {
         node->type = voidTy;
@@ -4666,7 +4643,8 @@ bool HIRSemanticAnalyzer::handlePtrBuiltin(HIRCall *node, const std::string &nam
     }
 
     // The pointee drives the result type — no generics machinery needed.
-    auto retTy = context->typeContext->getReference(pt->getBaseType(), /*isMutable=*/name == "__deref_mut");
+    auto retTy = name == "__cstr" ? context->typeContext->getCStr()
+                                  : context->typeContext->getReference(pt->getBaseType(), /*isMutable=*/name == "__deref_mut");
     node->type = retTy;
     if (auto *nr = dynamic_cast<HIRNameRef *>(node->callee.get()))
         nr->type = retTy;
@@ -4732,8 +4710,7 @@ bool HIRSemanticAnalyzer::handlePanicBuiltin(HIRCall *node, const std::string &n
     if (name != "panic")
         return false; // not the panic builtin
 
-    auto i8PtrTy = context->typeContext->getReference(
-        context->typeContext->getPrimitive(PrimitiveType::PrimKind::I8), false);
+    auto i8PtrTy = context->typeContext->getCStr();
     auto neverTy = context->typeContext->getPrimitive(PrimitiveType::PrimKind::NEVER);
 
     if (node->args.size() != 1)
@@ -4767,8 +4744,7 @@ bool HIRSemanticAnalyzer::handleAssertBuiltin(HIRCall *node, const std::string &
         return false; // not the assert builtin
 
     auto boolTy = context->typeContext->getPrimitive(PrimitiveType::PrimKind::BOOL);
-    auto i8PtrTy = context->typeContext->getReference(
-        context->typeContext->getPrimitive(PrimitiveType::PrimKind::I8), false);
+    auto i8PtrTy = context->typeContext->getCStr();
     auto voidTy = context->typeContext->getPrimitive(PrimitiveType::PrimKind::VOID);
 
     if (node->args.empty() || node->args.size() > 2)
@@ -4791,7 +4767,7 @@ bool HIRSemanticAnalyzer::handleAssertBuiltin(HIRCall *node, const std::string &
 }
 
 // ---------------------------------------------------------------------------
-// Builtin C-string helpers over `&i8` (the language's C-string spelling):
+// Builtin helpers over CStr:
 // `str_len` = libc strlen, `str_cmp` = libc strcmp (negative / 0 / positive).
 bool HIRSemanticAnalyzer::handleStrBuiltin(HIRCall *node, const std::string &name)
 {
@@ -4799,8 +4775,7 @@ bool HIRSemanticAnalyzer::handleStrBuiltin(HIRCall *node, const std::string &nam
         return false; // not a string builtin
 
     auto i32Ty = context->typeContext->getPrimitive(PrimitiveType::PrimKind::I32);
-    auto i8PtrTy = context->typeContext->getReference(
-        context->typeContext->getPrimitive(PrimitiveType::PrimKind::I8), false);
+    auto i8PtrTy = context->typeContext->getCStr();
 
     const size_t expected = (name == "str_len") ? 1 : 2;
     if (node->args.size() != expected)
@@ -4810,7 +4785,7 @@ bool HIRSemanticAnalyzer::handleStrBuiltin(HIRCall *node, const std::string &nam
     {
         analyzeExpr(arg.get());
         if (arg->type && !typesCompatible(i8PtrTy, arg->type))
-            log(*arg, "builtin '" + name + "' expects a '&i8' argument (a C string), got '" + arg->type->toString() + "'.");
+            log(*arg, "builtin '" + name + "' expects a CStr argument, got '" + arg->type->toString() + "'.");
     }
 
     node->type = i32Ty;
@@ -5432,6 +5407,13 @@ void HIRSemanticAnalyzer::visit(HIRCall *node)
         // an instantiation is mangled (`Vec$i32`), and methods live on the
         // definition (same rule as the Method branch).
         std::string funcName = customTy->getOriginName() + "::" + node->methodName;
+        if (node->methodName == "from_raw"
+            && (customTy->getOriginName() == "string$String" || customTy->getOriginName() == "vec$Vec")
+            && !inStdLib() && !context->ffiAllowed)
+        {
+            log(*node, "'" + displayName(funcName) + "' requires --allow-ffi: adopting a buffer requires a valid allocation, length and capacity.", E_FFIOutsideAllowedScope);
+            return;
+        }
         Symbol *symbol = SymbolTable::getInstance().lookupSymbol(funcName);
         if (!symbol)
         {

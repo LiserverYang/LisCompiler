@@ -87,6 +87,10 @@ public:
     std::shared_ptr<PrimitiveType> getPrimitive(PrimitiveType::PrimKind kind);
 
     std::shared_ptr<ReferenceType> getReference(std::shared_ptr<Type> base, bool isMutable);
+    std::shared_ptr<ReferenceType> getCStr() const
+    {
+        return cStr;
+    }
 
     /** Get (or create + cache) `*base` / `*mut base` — a raw pointer. */
     std::shared_ptr<PointerType> getPointer(std::shared_ptr<Type> base, bool isMutable);
@@ -200,6 +204,7 @@ public:
     void printTypeTable() const;
 
 private:
+    std::shared_ptr<ReferenceType> cStr;
     std::unordered_map<PrimitiveType::PrimKind, std::shared_ptr<PrimitiveType>> primitives;
     std::unordered_map<std::string, std::shared_ptr<CustomType>> customs;
     // Key = (genericParams, params, returnType). getFunction uses an empty

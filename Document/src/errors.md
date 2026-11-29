@@ -104,5 +104,4 @@
 ## 其它
 
 - 「useless cast from 'A' to 'B'」以 `info` 级别输出（非致命）。
-- 字符串字面量 `&i8` 提示以 `warning` 级别输出（一次性）。
 - `#[i_know]` 抑制的窄化转换以 `warning` 输出。

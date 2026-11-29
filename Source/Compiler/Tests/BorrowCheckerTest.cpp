@@ -516,6 +516,25 @@ TEST_F(BorrowCheckerTest, RetStructRefFieldFromGlobal)
     expectOk("let G = 1; struct H { pub r: &i32 } fn f() -> H { let h = H { r: &G }; ret h; } fn main() { ret 0; }");
 }
 
+TEST_F(BorrowCheckerTest, BranchJoinRetainsPossibleLocalBorrow)
+{
+    expectError("let G = 1; fn select(b: bool) -> &i32 { let x = 2; let mut r = &G;"
+                " if b { r = &x; } else { r = &G; } ret r; }",
+        "does not live long enough");
+    expectOk("let G = 1; fn select(b: bool) -> &i32 { let x = 2; let mut r = &x;"
+             " if b { r = &G; } else { r = &G; } ret r; }");
+}
+
+TEST_F(BorrowCheckerTest, ReturnedBorrowMustMatchCallContract)
+{
+    expectError("fn choose(a: &i32, b: &i32) -> &i32 { ret b; }", "cannot prove the source");
+    expectError("struct S { pub v: i32 } impl S { fn get(self: &S, other: &i32) -> &i32 { ret other; } }",
+        "cannot prove the source");
+    expectOk("struct S { pub v: i32 } impl S { fn get(self: &S, other: &i32) -> &i32 { ret &self.v; } }");
+    expectError("fn id(p: &i32) -> &i32 { ret p; } fn f() -> &i32 { let local = 1; ret id(&local); }",
+        "does not live long enough");
+}
+
 // ── Stage 4: field precision (disjoint fields coexist) ─────────────────────────
 
 TEST_F(BorrowCheckerTest, DisjointSharedThenMut)

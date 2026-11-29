@@ -127,15 +127,20 @@ private:
 class ReferenceType : public Type
 {
 public:
-    ReferenceType(std::shared_ptr<Type> base, bool isMutable);
+    ReferenceType(std::shared_ptr<Type> base, bool isMutable, bool isCStr = false);
     std::shared_ptr<Type> getBaseType() const;
     bool isMutableRef() const;
+    bool isCStr() const
+    {
+        return cString;
+    }
     bool equals(const std::shared_ptr<Type> &other) const override;
     std::string toString() const override;
 
 private:
     std::shared_ptr<Type> baseType;
     bool isMutable;
+    bool cString;
 };
 
 // --- 2a. 裸指针类型 *T / *mut T ---

@@ -303,12 +303,11 @@ TEST_F(RuntimeTest, FfiOpaqueHandleFileIo)
         "    #[i_know = \"byte buffer for C\"]\n"
         "    let mut buf: [i8; 16] = [(0 as i8); 16];\n"
         "    let r = fopen(path, \"r\");\n"
-        // Raw pointers cannot be compared (there is no null literal either), so the
-        // READ result is checked by CONTENT through the C-string builtin.
         "    fgets(&mut buf[0], 16, r);\n"
         "    fclose(r);\n"
         "    remove(path);\n"
-        "    if str_cmp(&buf[0], \"hello\\n\") != 0 { ret 2; }\n"
+        "    let expected = ['h' as i8, 'e' as i8, 'l' as i8, 'l' as i8, 'o' as i8, '\\n' as i8, '\\0' as i8];\n"
+        "    let mut i = 0; while i < 7 { if buf[i] != expected[i] { ret 2; } i = i + 1; }\n"
         "    ret 0;\n"
         "}\n",
         0);

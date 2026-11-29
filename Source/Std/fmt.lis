@@ -17,9 +17,9 @@
 //
 //     print(Point { x: 1, y: 2 });   // 1,2
 //
-// The primitives (i8/i16/i32/i64/f32/f64/bool/char) and `&i8` (a C string) are
+// The primitives (i8/i16/i32/i64/f32/f64/bool/char) and `CStr` are
 // seeded by the compiler — they cannot carry a method body of their own — and
-// their lowering lives in the backend. `String` implements it in io.lis.
+// their lowering lives in the backend. `String` implements it in string.lis.
 //
 // The receiver is `&Self`: printing must not consume the value.
 

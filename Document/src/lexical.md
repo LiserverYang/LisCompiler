@@ -84,8 +84,8 @@ MMIO 的绝对地址属性使用单独的无符号地址语法。
 ### 字符串字面量
 
 `"..."`，转义：`\n` `\t` `\r` `\0` `\"` `\\`。支持多行字符串；UTF-8 字节原样通过。
-**字符串字面量的类型是 `&i8`**（裸指针，指向静态存储的 C 字符串）——编译器会给出一次性警告：
-「string literals are modelled as &i8 (raw pointer); a proper string type is not implemented yet」。
+**字符串字面量的类型是 `CStr`**，指向静态存储中以 NUL 结尾的字节序列。
+C 串操作读到第一个 NUL 为止。需要保留内嵌 NUL 字节时，可用 `String` 按长度处理。
 
 ### 布尔字面量
 

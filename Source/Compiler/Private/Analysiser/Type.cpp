@@ -147,8 +147,8 @@ PrimitiveType::PrimKind PrimitiveType::getKind(std::string str)
 }
 
 // ========================= ReferenceType =========================
-ReferenceType::ReferenceType(std::shared_ptr<Type> base, bool isMutable)
-    : Type(Kind::Reference), baseType(std::move(base)), isMutable(isMutable) {}
+ReferenceType::ReferenceType(std::shared_ptr<Type> base, bool isMutable, bool isCStr)
+    : Type(Kind::Reference), baseType(std::move(base)), isMutable(isMutable), cString(isCStr) {}
 
 std::shared_ptr<Type> ReferenceType::getBaseType() const
 {
@@ -164,11 +164,12 @@ bool ReferenceType::equals(const std::shared_ptr<Type> &other) const
 {
     if (other->getKind() != Kind::Reference) return false;
     auto rt = std::static_pointer_cast<ReferenceType>(other);
-    return rt->isMutable == isMutable && rt->baseType->equals(baseType);
+    return rt->cString == cString && rt->isMutable == isMutable && rt->baseType->equals(baseType);
 }
 
 std::string ReferenceType::toString() const
 {
+    if (cString) return "CStr";
     return (isMutable ? "&mut " : "&") + baseType->toString();
 }
 

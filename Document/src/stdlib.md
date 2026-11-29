@@ -59,7 +59,7 @@ vec 导入 math/option/iterator/drop；io 导入 fmt/string/option）—— 只�
 trait Display { fn show(self: &Self); }
 ```
 
-原语（i8/i16/i32/i64/f32/f64/bool/char）与 `&i8`（C 串）由编译器播种；`String` 在 io 里实现；
+原语（i8/i16/i32/i64/f32/f64/bool/char）与 `CStr` 由编译器播种；`String` 自己实现 `Display`；
 用户类型自己实现即可被 `print`/`println` 接受：
 
 ```lis
@@ -71,7 +71,7 @@ print(Point { x: 1, y: 2 });   // 1,2
 
 注意 `print` **按值**收参数（`fn print<T: Display>(x: T)`），所以打印一个非 Copy 值会**移动**
 它：`print(s); print(s);` 对 `String` 是 use-after-move。要重复打印就打印借用出来的 C 串：
-`print(s.to_cstr())`（`&i8` 是 Copy）。
+`print(s.to_cstr())`（`CStr` 是 Copy）。
 
 ## math 的浮点函数
 
@@ -226,7 +226,7 @@ enum Option<T> { Some(T), None }
 | 方法 | 签名 | 说明 |
 |---|---|---|
 | `o.unwrap()` | `-> T` | 取 `Some` 载荷；`None` 时 `panic("called unwrap on a None value")` |
-| `o.expect(msg: &i8)` | `-> T` | 同上，但用调用者传入的消息 panic |
+| `o.expect(msg: CStr)` | `-> T` | 同上，但用调用者传入的消息 panic |
 
 两者都**消费** option（按值 `self`），并且只可能有两种结局：拿到载荷，或进程终止。
 它们能实现的前提是 `panic` 的返回类型是 `never` —— `None` 臂不产生值，方法因此仍然
@@ -278,10 +278,10 @@ struct String
 | 方法 | 签名 | 说明 |
 |---|---|---|
 | `new()` | `-> String` | 空串，容量 16 |
-| `from_lit(s: &i8)` | `-> String` | 拷贝 C 字面量到堆 |
-| `to_cstr(self: &String)` | `-> &i8` | **返回借用接收者的引用**——借用绑定到 owner，move/`push_char` 与它冲突即报错 |
+| `from_lit(s: CStr)` | `-> String` | 拷贝第一个 NUL 之前的字节到堆 |
+| `to_cstr(self: &String)` | `-> CStr` | 借用接收者的缓冲区，move 和扩容会与存活的借用冲突 |
 | `push_char(self: &mut String, c: char)` | | 满时翻倍扩容；保持 null 结尾 |
-| `push_str(self: &mut String, other: &i8)` | | 追加 C 字符串 |
+| `push_str(self: &mut String, other: CStr)` | | 追加第一个 NUL 之前的字节 |
 | `index(self: &String, i: i32)` | `-> Option<char>` | 越界返回 None（两端检查） |
 | `is_empty(self: &String)` | `-> bool` | |
 | `len(self: &String)` | `-> i32` | 字节数（不含结尾 null） |
@@ -292,6 +292,7 @@ struct String
   只有 `String` 自己的方法能保证；读长度/容量用 `len()` / `cap()`。
   字段可见性由编译器强制（E3015），不是约定。
 - String 是**字节串**：中文按 UTF-8 字节计数（`len` 是字节数）。
+- 比较、哈希和输出处理 `len()` 个字节，包含内嵌 NUL。通过 `to_cstr()` 使用的 C 字符串操作在第一个 NUL 处停止。
 - `to_cstr` 的返回借用**会被追踪**：owner 被 move，或 `push_char`/`push_str` 扩容，都直接报错。
 - OOM 不检查。
 
