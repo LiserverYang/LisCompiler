@@ -1,5 +1,30 @@
 #include "RuntimeTestFixture.hpp"
 
+TEST_F(RuntimeTest, ComparisonPreservesMovesInsideItsOperands)
+{
+    emitOptLevel_ = 0;
+    expectRunProc(R"lis(
+let drops = 0;
+struct Tracked { pub value: i32 }
+impl Drop for Tracked {
+    fn drop(self) { drops = drops + 1; }
+}
+
+fn consume(item: Tracked) -> i32 {
+    ret item.value;
+}
+
+fn main() -> i32 {
+    {
+        let item = Tracked { value: 7 };
+        if consume(item) != 7 { ret 1; }
+    }
+    ret drops - 1;
+}
+)lis",
+        0);
+}
+
 TEST_F(RuntimeTest, EarlyResultErrorDropsOnlyInitializedValues)
 {
     emitOptLevel_ = 0;
