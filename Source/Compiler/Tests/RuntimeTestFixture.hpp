@@ -518,15 +518,21 @@ protected:
         // spawn so it sits in the pipe buffer (test inputs are small); closing
         // the write end gives the child EOF after it reads all of it.
         int savedIn = -1;
+        bool inPipe = false;
         int fdsIn[2] = {-1, -1};
         if (in)
         {
-            fflush(stdin);
-            savedIn = dup(fileno(stdin));
+            // A sharded runner can start with no inherited stdin. The child's
+            // CRT still expects its input pipe at descriptor 0.
+            if (fileno(stdin) == 0)
+            {
+                fflush(stdin);
+                savedIn = dup(0);
+            }
             if (_pipe(fdsIn, 65536, _O_BINARY) == 0)
             {
-                dup2(fdsIn[0], fileno(stdin));
-                if (fdsIn[0] != fileno(stdin)) close(fdsIn[0]);
+                inPipe = fdsIn[0] == 0 || dup2(fdsIn[0], 0) == 0;
+                if (fdsIn[0] != 0) close(fdsIn[0]);
                 _write(fdsIn[1], in->data(), (unsigned)in->size());
                 close(fdsIn[1]);
             }
@@ -565,8 +571,12 @@ protected:
         }
         if (in && savedIn != -1)
         {
-            dup2(savedIn, fileno(stdin));
+            dup2(savedIn, 0);
             close(savedIn);
+        }
+        else if (inPipe)
+        {
+            close(0);
         }
         return code;
 #else
