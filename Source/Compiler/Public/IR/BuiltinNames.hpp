@@ -98,9 +98,13 @@ inline BuiltinCategory classifyBuiltin(const std::string &name)
     // Like the heap primitives they are stdlib-only (E3013): user code goes
     // through io's safe API.
     static const std::unordered_set<std::string> io = {
-        "__read_byte", // () -> i32: the next byte, -1 at end of input
-        "__write",     // (*i8, i32) -> void: write n bytes to stdout
-        "__flush",     // () -> void: flush stdout
+        "__read_byte",         // () -> i32: the next byte, -1 at EOF or on error
+        "__stdin_error",       // () -> i32: ferror(stdin)
+        "__write",             // (*i8, i32) -> i32: bytes written to stdout
+        "__flush",             // () -> i32: fflush(stdout)
+        "__replace_file",      // (CStr, CStr) -> i32: 0 on success
+        "__file_is_null",      // (*T) -> i32: 1 for a null C handle, 0 otherwise
+        "__set_stream_binary", // (i32) -> i32: 0 or the old mode, negative on error
     };
     // INTERNAL entries: the `Display` lowering for the primitives, emitted by
     // monomorphization (a primitive cannot carry a method body). They are

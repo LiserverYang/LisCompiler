@@ -53,6 +53,36 @@ vec 导入 math/option/iterator/drop；io 导入 fmt/string/option）—— 只�
 
 `String` 的 `len()` 是字节数，所以"这一行多长"写 `read_line().len()`。
 
+| 字节流接口 | 说明 |
+|---|---|
+| `read_byte() -> Result<ByteRead, IoError>` | 返回 `Byte(i8)`（`0xFF` 存为 `-1`）或 `Eof`，读取错误为 `Err(Read)`。与以上读入函数共用预读缓冲 |
+| `write_bytes(&Vec<i8>) -> Result<i32, IoError>` | 写出所有字节，包含 NUL。成功返回写入的字节数 |
+| `flush_checked() -> Result<i32, IoError>` | 刷新标准输出，成功返回 0，缓冲区写入失败时返回 `Err(Flush)` |
+| `set_stdin_binary()` / `set_stdout_binary()` | 在使用对应流前调用。Windows 下关闭 C 运行库的换行和 Ctrl+Z 转换，其他平台直接成功。返回 `Result<i32, IoError>` |
+
+终端的逐键输入由操作系统的控制台模式控制。标准流切换二进制模式只影响 C 运行库的字节转换。[Microsoft CRT 文件访问模式](https://learn.microsoft.com/en-us/cpp/c-runtime-library/file-read-write-access-constants)
+
+## file —— 文件读写
+
+`file` 模块用于桌面程序，编译时沿用 `--allow-ffi` 授予文件系统访问。路径使用 `CStr`，
+Windows 上由 C 运行库的窄路径 API 解释。文件以二进制方式处理，保留原有换行和内嵌 NUL。
+
+```lis
+impt file { read_file, write_file };
+impt io { IoError };
+impt result { Result };
+
+fn copy_file(from: CStr, to: CStr) -> Result<i32, IoError>
+{
+    let bytes = read_file(from)?;
+    ret write_file(to, &bytes);
+}
+```
+
+- `read_file(path) -> Result<Vec<i8>, IoError>` 一次读入整个文件，空文件返回空向量。打不开文件和读取途中出错分别返回 `Open` 和 `Read`。
+- `write_file(path, &bytes) -> Result<i32, IoError>` 成功后返回保存的字节数。它以独占方式创建同目录的 `<path>.lis-save`，写完并关闭后才替换目标。已有同名临时文件时返回 `CreateTemp`，保留该文件和目标。替换失败时返回 `Replace`。
+- 保存采用文件替换语义。文件权限、链接关系等元数据以及断电持久性由调用者按项目需求处理。
+
 ## fmt —— Display
 
 ```lis

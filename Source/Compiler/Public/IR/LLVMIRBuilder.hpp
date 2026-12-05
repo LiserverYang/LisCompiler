@@ -325,7 +325,7 @@ private:
     llvm::Value *getStdFilePtr(unsigned stream);
     /// Flush stdout. Called before every abort, so a panic or a bounds check does
     /// not swallow the output a program already produced.
-    void emitFlushStdout();
+    llvm::Value *emitFlushStdout();
 
     /// The compiler-generated `Display` lowering for the primitives. A primitive
     /// cannot carry a method body, so monomorphization retargets `<i32>::show`

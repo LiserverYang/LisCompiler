@@ -4453,6 +4453,15 @@ bool HIRSemanticAnalyzer::checkFfiSafeType(HIRNode &owner, const std::shared_ptr
 
 void HIRSemanticAnalyzer::analyzeExternDeclaration(HIRFunction *f, const std::vector<std::shared_ptr<Type>> &paramTypes)
 {
+    const std::string &cName = f->cName.empty() ? f->name : f->cName;
+    // The file module grants access to arbitrary paths. Unlike the inherited
+    // standard streams, that access is opt-in even through the standard library.
+    if (!context->ffiAllowed && inStdLib() && (cName == "fopen" || cName == "remove"))
+    {
+        log(*f, "the 'file' module requires --allow-ffi for filesystem access.", E_FFIOutsideAllowedScope);
+        return;
+    }
+
     // 1. The capability. Fail-closed: the standard library may bind C (that is
     //    how the platform's own math/IO reach libc), user code needs --allow-ffi,
     //    and a judge runs without it.
@@ -4481,7 +4490,6 @@ void HIRSemanticAnalyzer::analyzeExternDeclaration(HIRFunction *f, const std::ve
     // 3. One signature per C symbol. Two modules may both declare the same C
     //    function (that is normal), but they must agree: LLVM keeps the FIRST
     //    declaration and would silently mis-call the other.
-    const std::string &cName = f->cName.empty() ? f->name : f->cName;
     auto sig = std::dynamic_pointer_cast<FunctionType>(f->type);
     auto it = context->externDecls.find(cName);
     if (it == context->externDecls.end())
@@ -4818,20 +4826,12 @@ bool HIRSemanticAnalyzer::handleIoBuiltin(HIRCall *node, const std::string &name
     }
 
     size_t expected = 0;
-    std::shared_ptr<Type> retTy = voidTy;
-    if (name == "__read_byte")
-    {
+    if (name == "__read_byte" || name == "__stdin_error" || name == "__flush")
         expected = 0;
-        retTy = i32Ty; // the byte, or -1 at end of input
-    }
-    else if (name == "__write")
-    {
+    else if (name == "__write" || name == "__replace_file")
         expected = 2;
-    }
-    else if (name == "__flush")
-    {
-        expected = 0;
-    }
+    else if (name == "__set_stream_binary" || name == "__file_is_null")
+        expected = 1;
     else
         return false; // not an IO primitive
 
@@ -4853,10 +4853,24 @@ bool HIRSemanticAnalyzer::handleIoBuiltin(HIRCall *node, const std::string &name
             log(*node->args[1], "builtin '__write' expects the byte count to be an 'i32', got '" + node->args[1]->type->toString() + "'.");
     }
 
-    node->type = retTy;
+    if (name == "__replace_file")
+    {
+        const auto cstr = context->typeContext->getCStr();
+        for (auto &arg : node->args)
+            if (arg->type && !arg->type->equals(cstr))
+                log(*arg, "builtin '__replace_file' expects CStr paths.");
+    }
+    if (name == "__set_stream_binary" && !node->args.empty() &&
+        node->args[0]->type && !node->args[0]->type->equals(i32Ty))
+        log(*node->args[0], "builtin '__set_stream_binary' expects an i32 stream number.");
+    if (name == "__file_is_null" && !node->args.empty() &&
+        node->args[0]->type && node->args[0]->type->getKind() != Type::Kind::Pointer)
+        log(*node->args[0], "builtin '__file_is_null' expects a raw file pointer.");
+
+    node->type = i32Ty;
     // A non-null type so MIR's buildNameRef/makeTempPlace is safe.
     if (auto *nr = dynamic_cast<HIRNameRef *>(node->callee.get()))
-        nr->type = retTy;
+        nr->type = i32Ty;
     return true;
 }
 

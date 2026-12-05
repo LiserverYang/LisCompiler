@@ -2004,20 +2004,30 @@ llvm::Value *LLVMIRBuilder::getStdFilePtr(unsigned stream)
     return builder_->CreateLoad(ptrTy, g);
 }
 
-void LLVMIRBuilder::emitFlushStdout()
+llvm::Value *LLVMIRBuilder::emitFlushStdout()
 {
     llvm::Function *fflushFn = getOrDeclareFflush();
-    builder_->CreateCall(fflushFn->getFunctionType(), fflushFn, {getStdFilePtr(1)});
+    return builder_->CreateCall(fflushFn->getFunctionType(), fflushFn, {getStdFilePtr(1)});
 }
 
 void LLVMIRBuilder::emitIoCall(FunctionState &fs, const MIRStmtCall &s, const std::vector<llvm::Value *> &args)
 {
+    auto *intTy = builder_->getInt32Ty();
+    auto *ptrTy = llvm::PointerType::getUnqual(ctx_);
+    llvm::Value *result = nullptr;
     if (s.funcName == "__read_byte")
     {
         llvm::Function *fgetcFn = getOrDeclareFgetc();
-        llvm::Value *byte = builder_->CreateCall(fgetcFn->getFunctionType(), fgetcFn, {getStdFilePtr(0)});
-        if (s.dest.has_value())
-            storePlace(fs, *s.dest, byte);
+        result = builder_->CreateCall(fgetcFn->getFunctionType(), fgetcFn, {getStdFilePtr(0)});
+    }
+    else if (s.funcName == "__stdin_error")
+    {
+        auto *fty = llvm::FunctionType::get(intTy, {ptrTy}, false);
+        result = builder_->CreateCall(fty, getOrDeclareLibcFunction("ferror", fty), {getStdFilePtr(0)});
+    }
+    else if (s.funcName == "__file_is_null")
+    {
+        result = builder_->CreateZExt(builder_->CreateIsNull(args[0]), intTy);
     }
     else if (s.funcName == "__write")
     {
@@ -2032,12 +2042,47 @@ void LLVMIRBuilder::emitIoCall(FunctionState &fs, const MIRStmtCall &s, const st
         // deduce to ArrayRef<Value*>.
         std::vector<llvm::Value *> writeArgs{
             ptr, llvm::ConstantInt::get(sizeTy, 1), n, getStdFilePtr(1)};
-        builder_->CreateCall(fwriteFn->getFunctionType(), fwriteFn, writeArgs);
+        auto *written = builder_->CreateCall(fwriteFn->getFunctionType(), fwriteFn, writeArgs);
+        result = builder_->CreateZExtOrTrunc(written, intTy);
     }
     else if (s.funcName == "__flush")
     {
-        emitFlushStdout();
+        result = emitFlushStdout();
     }
+    else if (s.funcName == "__replace_file")
+    {
+        const llvm::Triple target(context->module->getTargetTriple());
+        if (target.isOSWindows())
+        {
+            auto *fty = llvm::FunctionType::get(intTy, {ptrTy, ptrTy, intTy}, false);
+            auto *moveFile = getOrDeclareLibcFunction("MoveFileExA", fty);
+            if (target.getArch() == llvm::Triple::x86)
+                moveFile->setCallingConv(llvm::CallingConv::X86_StdCall);
+            // MOVEFILE_REPLACE_EXISTING. The temporary file is in the same directory.
+            auto *moved = builder_->CreateCall(fty, moveFile, {args[0], args[1], builder_->getInt32(1)});
+            moved->setCallingConv(moveFile->getCallingConv());
+            result = builder_->CreateSelect(builder_->CreateIsNull(moved), builder_->getInt32(-1), builder_->getInt32(0));
+        }
+        else
+        {
+            auto *fty = llvm::FunctionType::get(intTy, {ptrTy, ptrTy}, false);
+            result = builder_->CreateCall(fty, getOrDeclareLibcFunction("rename", fty), args);
+        }
+    }
+    else if (s.funcName == "__set_stream_binary")
+    {
+        const llvm::Triple target(context->module->getTargetTriple());
+        result = builder_->getInt32(0);
+        if (target.isOSWindows())
+        {
+            auto *fty = llvm::FunctionType::get(intTy, {intTy, intTy}, false);
+            // _O_BINARY from the Windows CRT. The argument is stdin (0) or stdout (1).
+            result = builder_->CreateCall(fty, getOrDeclareLibcFunction("_setmode", fty),
+                {args[0], builder_->getInt32(0x8000)});
+        }
+    }
+    if (result && s.dest.has_value())
+        storePlace(fs, *s.dest, result);
 }
 
 // ── The Display lowering for the primitives (__show_*) ───────────────────────

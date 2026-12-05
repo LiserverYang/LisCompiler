@@ -313,6 +313,110 @@ TEST_F(RuntimeTest, FfiOpaqueHandleFileIo)
         0);
 }
 
+TEST_F(RuntimeTest, FileIoRequiresFilesystemCapability)
+{
+    expectCompileFail("impt file { read_file }; fn main() -> i32 { ret 0; }",
+        "the 'file' module requires --allow-ffi");
+}
+
+TEST_F(RuntimeTest, FileIoRoundTripsBytesAndProtectsDestination)
+{
+    ffiForThisTest_ = true;
+    const fs::path path = exePath.string() + ".data";
+    const fs::path temp = path.string() + ".lis-save";
+    const std::string literal = "\"" + path.generic_string() + "\"";
+    const std::string source = R"(
+impt file { read_file, write_file };
+impt vec { Vec };
+
+fn main() -> i32
+{
+    let path = )" + literal + R"(;
+    match read_file(path) {
+        Ok(_) => { ret 1; },
+        Err(_) => { }
+    }
+    let mut bytes = Vec<i8>::new();
+    bytes.push('\0' as i8);
+    bytes.push((255 as char) as i8);
+    bytes.push('\r' as i8);
+    bytes.push('\n' as i8);
+    if write_file(path, &bytes).unwrap() != 4 { ret 2; }
+    let read = read_file(path).unwrap();
+    if read.len() != 4 || (read[0] as i32) != 0 || (read[1] as i32) != -1 ||
+        (read[2] as i32) != 13 || (read[3] as i32) != 10 { ret 3; }
+    bytes.clear();
+    if write_file(path, &bytes).unwrap() != 0 { ret 4; }
+    if read_file(path).unwrap().len() != 0 { ret 5; }
+    ret 0;
+}
+)";
+    expectRunProc(source, 0);
+    EXPECT_TRUE(fs::exists(path));
+    EXPECT_FALSE(fs::exists(temp));
+
+    std::ofstream(path, std::ios::binary) << "original";
+    std::ofstream(temp, std::ios::binary) << "other writer";
+    expectRunProc(R"(
+impt file { write_file };
+impt vec { Vec };
+
+fn main() -> i32
+{
+    let bytes = Vec<i8>::new();
+    match write_file()" + literal + R"(, &bytes) {
+        Ok(_) => { ret 1; },
+        Err(_) => { ret 0; }
+    }
+}
+)", 0);
+    auto read = [](const fs::path &file)
+    {
+        std::ifstream in(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    EXPECT_EQ(read(path), "original");
+    EXPECT_EQ(read(temp), "other writer");
+    fs::remove(path);
+    fs::remove(temp);
+}
+
+TEST_F(RuntimeTest, BinaryStdioPreservesEveryByte)
+{
+    ASSERT_TRUE(compile(R"(
+impt io { read_byte, write_bytes, flush_checked, set_stdin_binary, set_stdout_binary, IoError };
+impt vec { Vec };
+
+fn echo_bytes() -> Result<i32, IoError>
+{
+    set_stdin_binary()?;
+    set_stdout_binary()?;
+    let mut bytes = Vec<i8>::new();
+    while true {
+        match read_byte()? {
+            Byte(byte) => { bytes.push(byte); },
+            Eof => { break; }
+        }
+    }
+    let written = write_bytes(&bytes)?;
+    flush_checked()?;
+    ret Result::Ok(written);
+}
+
+fn main() -> i32
+{
+    match echo_bytes() {
+        Ok(written) => { if written == 5 { ret 0; } ret 1; },
+        Err(_) => { ret 2; }
+    }
+}
+)"));
+    const std::string input("\x00\x1a\xff\r\n", 5);
+    std::string output;
+    EXPECT_EQ(linkAndRun(&output, &input), 0);
+    EXPECT_EQ(output, input);
+}
+
 // ── export fn: the reverse boundary (C calls Lis) ───────────────────────────
 
 TEST_F(RuntimeTest, FfiExportCalledFromC)

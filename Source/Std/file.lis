@@ -1,0 +1,83 @@
+// Whole-file byte I/O for hosted programs.
+impt io { IoError };
+impt result { Result };
+impt string { String };
+impt vec { Vec };
+
+struct File { }
+
+extern "C" fn fopen(path: CStr, mode: CStr) -> *mut File;
+extern "C" fn fgetc(file: *mut File) -> i32;
+extern "C" fn fputc(byte: i32, file: *mut File) -> i32;
+extern "C" fn ferror(file: *mut File) -> i32;
+extern "C" fn fclose(file: *mut File) -> i32;
+extern "C" fn remove(path: CStr) -> i32;
+
+fn read_contents(file: *mut File, bytes: &mut Vec<i8>) -> Result<i32, IoError>
+{
+    let mut byte = fgetc(file);
+    while byte >= 0 {
+        // Vec doubles an i32 capacity. The next growth after this would overflow.
+        if bytes.len() == 1073741824 { ret Result::Err(IoError::TooLarge); }
+        bytes.push((byte as char) as i8);
+        byte = fgetc(file);
+    }
+    if ferror(file) != 0 { ret Result::Err(IoError::Read); }
+    ret Result::Ok(bytes.len());
+}
+
+fn read_file(path: CStr) -> Result<Vec<i8>, IoError>
+{
+    if str_len(path) == 0 { ret Result::Err(IoError::InvalidPath); }
+    let file = fopen(path, "rb");
+    if __file_is_null(file) != 0 { ret Result::Err(IoError::Open); }
+    let mut bytes = Vec<i8>::new();
+    let contents = read_contents(file, &mut bytes);
+    let closed = fclose(file);
+    contents?;
+    if closed != 0 { ret Result::Err(IoError::Close); }
+    ret Result::Ok(bytes);
+}
+
+fn write_contents(file: *mut File, bytes: &Vec<i8>) -> Result<i32, IoError>
+{
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        if fputc(bytes[i] as i32, file) < 0 { ret Result::Err(IoError::Write); }
+        i = i + 1;
+    }
+    ret Result::Ok(len);
+}
+
+// Save through an exclusively created file in the same directory. Until the
+// write and close succeed, the destination is untouched.
+fn write_file(path: CStr, bytes: &Vec<i8>) -> Result<i32, IoError>
+{
+    if str_len(path) == 0 { ret Result::Err(IoError::InvalidPath); }
+    let mut name = String::from_lit(path);
+    name.push_str(".lis-save");
+    let temp = name.to_cstr();
+
+    let file = fopen(temp, "wbx");
+    if __file_is_null(file) != 0 { ret Result::Err(IoError::CreateTemp); }
+    let written = write_contents(file, bytes);
+    let closed = fclose(file);
+    match written {
+        Err(error) => {
+            remove(temp);
+            ret Result::Err(error);
+        },
+        Ok(count) => {
+            if closed != 0 {
+                remove(temp);
+                ret Result::Err(IoError::Close);
+            }
+            if __replace_file(temp, path) != 0 {
+                remove(temp);
+                ret Result::Err(IoError::Replace);
+            }
+            ret Result::Ok(count);
+        }
+    }
+}

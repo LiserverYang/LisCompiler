@@ -3,11 +3,8 @@
 //
 // io.lis
 //
-// Input and output. Everything here is ordinary Lis code — the compiler only
-// provides the three byte-stream primitives (`__read_byte` / `__write` /
-// `__flush`, standard-library only) and the lowering of `Display` for the
-// primitives. Tokenizing, number parsing and line handling are policy, and
-// policy lives here.
+// Input and output. The compiler provides access to the C runtime streams and
+// the primitive Display implementations. Tokenizing and line handling live here.
 //
 // INPUT IS TOKEN BASED. The numeric readers skip any whitespace (spaces, tabs,
 // newlines) and consume exactly ONE token, so "3 4" on one line, one value per
@@ -36,6 +33,28 @@
 impt fmt { Display };
 impt string { String };
 impt option { Option };
+impt result { Result };
+impt vec { Vec };
+
+enum IoError
+{
+    InvalidPath,
+    Open,
+    Read,
+    Write,
+    Flush,
+    Close,
+    CreateTemp,
+    Replace,
+    TooLarge,
+    StreamMode
+}
+
+enum ByteRead
+{
+    Byte(i8),
+    Eof
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Output
@@ -80,6 +99,37 @@ fn flush()
     __flush();
 }
 
+// Write the live bytes in order, including embedded NUL. Call flush_checked()
+// when the receiving process or terminal must see them immediately.
+fn write_bytes(bytes: &Vec<i8>) -> Result<i32, IoError>
+{
+    let len = bytes.len();
+    if len == 0 { ret Result::Ok(0); }
+    let written = __write(bytes.at_ref(0), len);
+    if written != len { ret Result::Err(IoError::Write); }
+    ret Result::Ok(written);
+}
+
+fn flush_checked() -> Result<i32, IoError>
+{
+    if __flush() != 0 { ret Result::Err(IoError::Flush); }
+    ret Result::Ok(0);
+}
+
+// Set these before using the respective stream. On Windows this disables C
+// runtime CRLF/Ctrl-Z translation. The console's input mode is independent.
+fn set_stdin_binary() -> Result<i32, IoError>
+{
+    if __set_stream_binary(0) < 0 { ret Result::Err(IoError::StreamMode); }
+    ret Result::Ok(0);
+}
+
+fn set_stdout_binary() -> Result<i32, IoError>
+{
+    if __set_stream_binary(1) < 0 { ret Result::Err(IoError::StreamMode); }
+    ret Result::Ok(0);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Input
 // ─────────────────────────────────────────────────────────────────────────────
@@ -116,6 +166,19 @@ fn take_byte() -> i32
         ret c;
     }
     ret __read_byte();
+}
+
+// Shares lookahead with the token readers so changing reading styles does
+// not discard a buffered byte.
+fn read_byte() -> Result<ByteRead, IoError>
+{
+    let byte = take_byte();
+    if byte >= 0 {
+        let value = (byte as char) as i8;
+        ret Result::Ok(ByteRead::Byte(value));
+    }
+    if __stdin_error() != 0 { ret Result::Err(IoError::Read); }
+    ret Result::Ok(ByteRead::Eof);
 }
 
 // Whitespace, as the token readers define it: space, tab, LF, CR, VT, FF.
