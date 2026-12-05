@@ -40,6 +40,9 @@ public:
     virtual bool equals(const std::shared_ptr<Type> &other) const = 0;
     virtual std::string toString() const = 0;
 
+    /// Equality plus the implicit reference and raw-pointer coercions for a value.
+    bool acceptsValueOfType(const std::shared_ptr<Type> &actual) const;
+
     /// Copy semantics: primitives, raw pointers and SHARED references are Copy;
     /// `&mut T` is NOT (duplicating an exclusive reference would break the very
     /// exclusivity the borrow checker guarantees), and the owned aggregates

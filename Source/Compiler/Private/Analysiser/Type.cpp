@@ -23,6 +23,28 @@ bool is_one_of(const T &value, const Args &...args)
 // ========================= Type =========================
 Type::Type(Kind kind) : kind(kind) {}
 
+bool Type::acceptsValueOfType(const std::shared_ptr<Type> &actual) const
+{
+    if (!actual)
+        return false;
+    if (equals(actual))
+        return true;
+
+    const auto *ref = dynamic_cast<const ReferenceType *>(actual.get());
+    if (const auto *expected = dynamic_cast<const ReferenceType *>(this))
+        return ref && !expected->isCStr() && !expected->isMutableRef() && (ref->isMutableRef() || ref->isCStr()) && expected->getBaseType()->equals(ref->getBaseType());
+
+    if (const auto *expected = dynamic_cast<const PointerType *>(this))
+    {
+        // A borrow can decay to a raw pointer, preserving or dropping mutability.
+        if (ref)
+            return (ref->isMutableRef() || !expected->isMutablePtr()) && expected->getBaseType()->equals(ref->getBaseType());
+        const auto *ptr = dynamic_cast<const PointerType *>(actual.get());
+        return ptr && ptr->isMutablePtr() && !expected->isMutablePtr() && expected->getBaseType()->equals(ptr->getBaseType());
+    }
+    return false;
+}
+
 bool Type::isCopyable() const
 {
     // A GENERIC PARAMETER is Copy only when its bounds say so (`T: Copy`).

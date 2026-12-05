@@ -42,33 +42,7 @@ bool typesCompatible(const std::shared_ptr<Type> &expected, const std::shared_pt
     if (actual->getKind() == Type::Kind::Primitive
         && std::static_pointer_cast<PrimitiveType>(actual)->getPrimKind() == PrimitiveType::PrimKind::NEVER)
         return true;
-    auto re = std::dynamic_pointer_cast<ReferenceType>(expected);
-    auto ra = std::dynamic_pointer_cast<ReferenceType>(actual);
-    if (re && ra && !re->isCStr() && !re->isMutableRef() && (ra->isMutableRef() || ra->isCStr())
-        && re->getBaseType()->equals(ra->getBaseType()))
-        return true;
-
-    // ── implicit indirection coercions (all in the SOUND direction) ──────────
-    //   &T     → *T        a shared borrow decays to a read-only raw pointer
-    //   &mut T → *mut T    a mutable borrow decays to a writable raw pointer
-    //   &mut T → *T        (mutability simply dropped)
-    //   *mut T → *T        (mutability simply dropped)
-    // The REVERSE (*T → &T) is deliberately NOT a coercion: turning an
-    // unverified address into a borrow would let a raw pointer bypass the borrow
-    // checker entirely. The stdlib does that explicitly with `__deref`.
-    auto pe = std::dynamic_pointer_cast<PointerType>(expected);
-    auto pa = std::dynamic_pointer_cast<PointerType>(actual);
-    if (pe)
-    {
-        if (pa && !pe->isMutablePtr() && pa->isMutablePtr()
-            && pe->getBaseType()->equals(pa->getBaseType()))
-            return true; // *mut T → *T
-        if (ra && pe->getBaseType()->equals(ra->getBaseType())
-            && (ra->isMutableRef() || !pe->isMutablePtr()))
-            return true; // &mut T → *mut T / *T, and &T → *T
-    }
-
-    return expected->equals(actual);
+    return expected->acceptsValueOfType(actual);
 }
 
 /// True when a RAW field type mentions `name` BY VALUE — i.e. somewhere that is

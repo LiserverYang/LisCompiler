@@ -1,19 +1,23 @@
 #include "IR/MIRVerifier.hpp"
+#include "IR/BuiltinNames.hpp"
 #include "IR/MIR.hpp"
 
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace mir
 {
 namespace
 {
+using FunctionMap = std::unordered_map<std::string_view, const MIRFunction *>;
+
 class BodyVerifier
 {
 public:
-    BodyVerifier(const MIRFunction &function, VerificationStage stage)
-        : function_(function), stage_(stage)
+    BodyVerifier(const MIRFunction &function, VerificationStage stage, const FunctionMap &functions)
+        : function_(function), stage_(stage), functions_(functions), concrete_(stage == VerificationStage::AfterMonomorphization && function.genericParams.empty())
     {
     }
 
@@ -27,8 +31,7 @@ public:
         if (!body.returnType)
             fail("missing return type");
 
-        const bool concrete = stage_ == VerificationStage::AfterMonomorphization && function_.genericParams.empty();
-        if (concrete)
+        if (concrete_)
             verifyConcreteType(body.returnType);
         for (size_t i = 0; i < body.locals.size(); ++i)
         {
@@ -39,9 +42,11 @@ public:
                 fail("argument locals are not contiguous after the return slot");
             if (!local.type)
                 fail("missing type for local " + local.name);
-            if (concrete)
+            if (concrete_)
                 verifyConcreteType(local.type);
         }
+        if (concrete_ && !body.returnType->equals(body.locals.front().type))
+            fail("return slot: expected " + body.returnType->toString() + ", got " + body.locals.front().type->toString());
 
         for (size_t i = 0; i < body.blocks.size(); ++i)
         {
@@ -107,6 +112,9 @@ public:
     {
         verifyPlace(statement.lhs);
         std::visit(*this, statement.rhs);
+        // Source-level returns write to _0 before running their scope cleanup.
+        if (concrete_ && statement.lhs.base != PlaceBase::Global && statement.lhs.index == 0 && statement.lhs.projections.empty())
+            verifyValue(function_.body.returnType, rvalueType(statement.rhs), "return value");
     }
 
     void operator()(const MIRStmtCall &call) const
@@ -125,8 +133,10 @@ public:
         std::visit(*this, call.callee);
         for (const auto &argument : call.args)
             std::visit(*this, argument);
-        if (stage_ == VerificationStage::AfterMonomorphization && function_.genericParams.empty() && !call.genericParams.empty())
+        if (concrete_ && !call.genericParams.empty())
             fail("uninstantiated call to " + call.funcName);
+        if (concrete_ && !call.isIndirect && !call.isExtern && classifyBuiltin(call.funcName) == BuiltinCategory::NotBuiltin)
+            verifyDirectCall(call);
     }
 
     void operator()(const MIRStmtDrop &statement) const
@@ -148,7 +158,11 @@ public:
     void operator()(const MIRTermReturn &term) const
     {
         if (term.value)
+        {
             std::visit(*this, *term.value);
+            if (concrete_)
+                verifyValue(function_.body.returnType, operandType(*term.value), "return value");
+        }
     }
     void operator()(const MIRTermCall &term) const
     {
@@ -163,6 +177,8 @@ public:
 private:
     const MIRFunction &function_;
     VerificationStage stage_;
+    const FunctionMap &functions_;
+    const bool concrete_;
     std::optional<BasicBlockId> block_;
     std::unordered_set<const Type *> checkedTypes_;
 
@@ -186,11 +202,84 @@ private:
     void verifyPlace(const MIRPlace &place) const
     {
         const size_t localCount = function_.body.locals.size();
-        if (place.base == PlaceBase::Local && place.index >= localCount)
+        if (place.base != PlaceBase::Global && place.index >= localCount)
             fail("invalid local index " + std::to_string(place.index));
         for (const auto &projection : place.projections)
             if (projection.kind == ProjectionKind::Index && projection.localIndex >= localCount)
                 fail("invalid index projection local " + std::to_string(projection.localIndex));
+    }
+
+    const std::shared_ptr<Type> &placeType(const MIRPlace &place) const
+    {
+        if (place.base != PlaceBase::Global && place.projections.empty())
+            return function_.body.locals[place.index].type;
+        return place.type;
+    }
+
+    const std::shared_ptr<Type> &operandType(const MIROperand &operand) const
+    {
+        return std::visit([this](const auto &value) -> const std::shared_ptr<Type> &
+            {
+                if constexpr (std::is_same_v<std::decay_t<decltype(value)>, MIRConst>)
+                    return value.type;
+                else
+                    return placeType(value.place); },
+            operand);
+    }
+
+    std::shared_ptr<Type> rvalueType(const MIRRValue &rvalue) const
+    {
+        return std::visit([this](const auto &value) -> std::shared_ptr<Type>
+            {
+                using T = std::decay_t<decltype(value)>;
+                if constexpr (std::is_same_v<T, MIRRValueUse>)
+                    return operandType(value.operand);
+                else if constexpr (std::is_same_v<T, MIRRValueCast>)
+                    return value.targetType;
+                else if constexpr (std::is_same_v<T, MIRRValueRef> || std::is_same_v<T, MIRRValueAddrOf>)
+                {
+                    const auto &base = placeType(value.place);
+                    if (!base)
+                        return nullptr;
+                    if constexpr (std::is_same_v<T, MIRRValueRef>)
+                        return std::make_shared<ReferenceType>(base, value.isMut);
+                    else
+                        return std::make_shared<PointerType>(base, false);
+                }
+                else
+                    return value.type; },
+            rvalue);
+    }
+
+    void verifyValue(const std::shared_ptr<Type> &expected, const std::shared_ptr<Type> &actual, const std::string &where) const
+    {
+        const auto *primitive = dynamic_cast<const PrimitiveType *>(actual.get());
+        if ((primitive && (primitive->getPrimKind() == PrimitiveType::PrimKind::VOID || primitive->getPrimKind() == PrimitiveType::PrimKind::NEVER)) || !expected || !expected->acceptsValueOfType(actual))
+            fail(where + ": expected " + (expected ? expected->toString() : "<missing type>") + ", got " + (actual ? actual->toString() : "<missing type>"));
+    }
+
+    void verifyDirectCall(const MIRStmtCall &call) const
+    {
+        const auto target = functions_.find(call.funcName);
+        if (target == functions_.end())
+            fail("unresolved direct call to " + call.funcName);
+
+        const auto &body = target->second->body;
+        if (body.argCount >= body.locals.size())
+            fail("invalid signature for " + call.funcName);
+        if (call.args.size() != body.argCount)
+            fail("call to " + call.funcName + ": expected " + std::to_string(body.argCount) + " arguments, got " + std::to_string(call.args.size()));
+
+        for (size_t i = 0; i < call.args.size(); ++i)
+            verifyValue(body.locals[i + 1].type, operandType(call.args[i]), "argument " + std::to_string(i + 1) + " of " + call.funcName);
+
+        if (call.dest)
+        {
+            const auto &dest = placeType(*call.dest);
+            // Void and never calls may carry a matching result temp with no storage.
+            if (!dest || !body.returnType || !dest->equals(body.returnType))
+                verifyValue(dest, body.returnType, "result of " + call.funcName);
+        }
     }
 
     void verifyConcreteType(const std::shared_ptr<Type> &type)
@@ -240,11 +329,15 @@ private:
 
 void verify(const MIRProgram &program, VerificationStage stage)
 {
+    FunctionMap functions;
     for (const auto &function : program.functions)
     {
         if (!function)
             throw std::runtime_error("MIR verification failed: null function");
-        BodyVerifier(*function, stage).run();
+        if (stage == VerificationStage::AfterMonomorphization && function->genericParams.empty())
+            functions.try_emplace(function->name, function.get());
     }
+    for (const auto &function : program.functions)
+        BodyVerifier(*function, stage, functions).run();
 }
 } // namespace mir
