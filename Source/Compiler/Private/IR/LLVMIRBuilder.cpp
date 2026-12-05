@@ -776,31 +776,27 @@ void LLVMIRBuilder::lowerCall(FunctionState &fs,
 
     // An extern "C" call may need C's ABI for bool (see toLLVMTypeForFfi): the Lis
     // value is i1, the declared parameter is i8.
-    std::shared_ptr<FunctionType> externSig;
-    if (s.isExtern)
-    {
-        if (auto *mv = std::get_if<MIRMove>(&s.callee))
-            externSig = std::dynamic_pointer_cast<FunctionType>(mv->place.type);
-        else if (auto *cp = std::get_if<MIRCopy>(&s.callee))
-            externSig = std::dynamic_pointer_cast<FunctionType>(cp->place.type);
-        if (externSig)
-            for (size_t i = 0; i < args.size() && i < externSig->getParams().size(); ++i)
-                args[i] = coerceBoolToC(args[i], externSig->getParams()[i]);
-    }
+    const auto &calleeType = std::visit([](const auto &operand) -> const std::shared_ptr<Type> &
+        {
+            if constexpr (std::is_same_v<std::decay_t<decltype(operand)>, MIRConst>)
+                return operand.type;
+            else
+                return operand.place.type;
+        }, s.callee);
+    auto externSig = s.isExtern ? std::dynamic_pointer_cast<FunctionType>(calleeType) : nullptr;
+    if (externSig)
+        for (size_t i = 0; i < args.size() && i < externSig->getParams().size(); ++i)
+            args[i] = coerceBoolToC(args[i], externSig->getParams()[i]);
 
     // ...and the same for an aggregate passed BY VALUE (FfiAbi). The coercion IS a
     // load of a different type, which is exactly what clang emits: for a small
     // struct it loads an integer of the same size, for a big one it hands C the
     // address of a COPY (C may write to it).
     FfiAbi::Plan externPlan;
-    std::shared_ptr<FunctionType> planSig;
-    if (s.isExtern)
+    const auto &planSig = externSig;
+    if (planSig)
     {
-        if (auto *mv = std::get_if<MIRMove>(&s.callee))
-            planSig = std::dynamic_pointer_cast<FunctionType>(mv->place.type);
-        else if (auto *cp = std::get_if<MIRCopy>(&s.callee))
-            planSig = std::dynamic_pointer_cast<FunctionType>(cp->place.type);
-        if (planSig && FfiAbi::needsPlan(*planSig))
+        if (FfiAbi::needsPlan(*planSig))
         {
             externPlan = FfiAbi::classify(*planSig, context->targetTriple, context->module->getDataLayout(), ctx_);
             if (externPlan.valid)
@@ -921,81 +917,14 @@ void LLVMIRBuilder::lowerCall(FunctionState &fs,
         return;
     }
 
-    // Resolve the callee.
-    llvm::Function *callee = nullptr;
-    llvm::Value *indirectPtr = nullptr;
-    std::shared_ptr<FunctionType> indirectTy;
-
-    if (auto *move = std::get_if<MIRMove>(&s.callee))
-    {
-        // An extern "C" call: DECLARE the C symbol with the callee's
-        // own signature. This has to come BEFORE the function-pointer fallback
-        // below: an extern callee's place is function-TYPED (the HIR name-ref
-        // carries a FunctionType), so that branch would load a value that was
-        // never stored — the symbol is defined in another object file, not in a
-        // local slot.
-        if (s.isExtern)
-        {
-            callee = getOrDeclareExternFn(s.funcName,
-                std::dynamic_pointer_cast<FunctionType>(move->place.type));
-        }
-        else
-        {
-            // Direct call by name (most common path): the callee temp holds the
-            // function name and s.funcName is the real symbol.
-            callee = context->module->getFunction(s.funcName);
-            if (!callee)
-            {
-                // Not a module function. If the callee place is FUNCTION-typed it is
-                // a function-pointer VALUE (a local/param) — call through it rather
-                // than minting a bogus external declaration.
-                auto funcTy = std::dynamic_pointer_cast<FunctionType>(move->place.type);
-                if (funcTy)
-                {
-                    indirectPtr = loadPlace(fs, move->place);
-                    indirectTy = funcTy;
-                }
-                else
-                {
-                    // The function is external — declare it with an opaque signature
-                    // (stdlib/intrinsic calls).
-                    callee = getOrDeclareFn(s.funcName);
-                }
-            }
-        }
-    }
-    else if (auto *copy = std::get_if<MIRCopy>(&s.callee))
-    {
-        if (s.isExtern)
-        {
-            // Same as the MIRMove case: declare the C symbol, never treat the
-            // extern callee as a function-pointer value.
-            callee = getOrDeclareExternFn(s.funcName,
-                std::dynamic_pointer_cast<FunctionType>(copy->place.type));
-        }
-        else
-        {
-            callee = context->module->getFunction(s.funcName);
-            if (!callee)
-            {
-                auto funcTy = std::dynamic_pointer_cast<FunctionType>(copy->place.type);
-                if (funcTy)
-                {
-                    indirectPtr = loadPlace(fs, copy->place);
-                    indirectTy = funcTy;
-                }
-                else
-                {
-                    callee = getOrDeclareFn(s.funcName);
-                }
-            }
-        }
-    }
-
     // Indirect call: rebuild the llvm::FunctionType from the MIR FunctionType
     // (opaque pointers erase it), then call through the loaded pointer.
-    if (indirectPtr)
+    if (s.isIndirect)
     {
+        auto indirectTy = std::dynamic_pointer_cast<FunctionType>(calleeType);
+        if (!indirectTy)
+            throw std::runtime_error("indirect call has no function type: " + s.funcName);
+        auto *indirectPtr = lowerOperand(fs, s.callee);
         std::vector<llvm::Type *> paramTys;
         for (const auto &p : indirectTy->getParams())
             paramTys.push_back(toLLVMType(p));
@@ -1011,6 +940,11 @@ void LLVMIRBuilder::lowerCall(FunctionState &fs,
             storePlace(fs, *s.dest, call);
         return;
     }
+
+    llvm::Function *callee = s.isExtern ? getOrDeclareExternFn(s.funcName, externSig)
+                                       : context->module->getFunction(s.funcName);
+    if (!callee)
+        throw std::runtime_error("unresolved direct call: " + s.funcName);
 
     if (unwindDest.has_value())
     {

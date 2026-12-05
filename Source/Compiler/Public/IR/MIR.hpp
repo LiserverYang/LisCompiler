@@ -213,8 +213,8 @@ struct MIRStmtAssign
 struct MIRStmtCall
 {
     std::optional<MIRPlace> dest; // where to put return value (none = void)
-    MIROperand callee;            // func pointer / name operand
-    std::string funcName;         // for debug / direct calls
+    MIROperand callee;            // symbolic constant for a direct call, value for an indirect call
+    std::string funcName;         // direct call target / debug name for indirect calls
     std::vector<MIROperand> args;
     std::vector<std::shared_ptr<Type>> genericParams;
 

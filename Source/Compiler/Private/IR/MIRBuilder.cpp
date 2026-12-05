@@ -1958,7 +1958,9 @@ MIRPlace MIRBuilder::buildNameRef(HIRNameRef *ref)
     // We model it as a use of the name directly in a temp assignment.
     MIRConst nameConst{
         .kind = MIRConst::Kind::String,
-        .value = ref->name,
+        .value = ref->symbol && ref->symbol->isExtern && !ref->symbol->cName.empty()
+                     ? ref->symbol->cName
+                     : ref->name,
         .type = ref->type,
     };
     emitAssign(tmp, MIRRValueUse{.operand = std::move(nameConst)});
@@ -2002,20 +2004,15 @@ MIRPlace MIRBuilder::buildBinaryOp(HIRBinaryOp *bin)
                                               : bin->type;
         MIRPlace dest = makeTempPlace(calleeRet);
 
-        // Callee name operand (mirrors buildCall's direct-call path: the place
-        // holds the fully-qualified name as a string const; lowerCall resolves
-        // funcName against the module, falling back to a declared external).
-        MIRPlace calleePlace = makeTempPlace(bin->operatorMethodType);
+        // A direct-call symbol carries the signature without taking an address.
         MIRConst nameConst{
             .kind = MIRConst::Kind::String,
             .value = bin->operatorMethodName,
             .type = bin->operatorMethodType,
         };
-        emitAssign(calleePlace, MIRRValueUse{.operand = std::move(nameConst)});
-
         emit(MIRStmtCall{
             .dest = dest,
-            .callee = placeToOperand(calleePlace),
+            .callee = std::move(nameConst),
             .funcName = bin->operatorMethodName,
             .args = {std::move(lhs), std::move(rhs)},
             .genericParams = bin->operatorStructArgs,
@@ -2362,6 +2359,8 @@ MIRPlace MIRBuilder::buildCall(HIRCall *call)
                 funcName = nameRef->symbol->cName;
             else
                 funcName = nameRef->name;
+            if (!calleeIsIndirect)
+                return MIRConst{.kind = MIRConst::Kind::String, .value = funcName, .type = nameRef->type};
             MIRPlace p = buildNameRef(nameRef);
             return placeToOperand(p);
         }
@@ -2521,12 +2520,8 @@ MIRPlace MIRBuilder::emitIndexMethodCall(HIRIndexAccess *ia,
     MIROperand idx = indexOverride.has_value() ? *indexOverride
                                                : exprToOperand(ia->index.get());
 
-    // The callee name operand, exactly as buildBinaryOp builds it for an
-    // overloaded operator (lowerCall resolves funcName against the module).
-    MIRPlace calleePlace = makeTempPlace(methodType);
     MIRConst nameConst{
         .kind = MIRConst::Kind::String, .value = methodName, .type = methodType};
-    emitAssign(calleePlace, MIRRValueUse{.operand = std::move(nameConst)});
 
     std::vector<MIROperand> args;
     args.push_back(std::move(recv));
@@ -2537,7 +2532,7 @@ MIRPlace MIRBuilder::emitIndexMethodCall(HIRIndexAccess *ia,
     MIRPlace dest = makeTempPlace(methodType->getReturnType());
     emit(MIRStmtCall{
         .dest = dest,
-        .callee = placeToOperand(calleePlace),
+        .callee = std::move(nameConst),
         .funcName = methodName,
         .args = std::move(args),
         // The struct's generic args MUST ride along: a call with a non-empty

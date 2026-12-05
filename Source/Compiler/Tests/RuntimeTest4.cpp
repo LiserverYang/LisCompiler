@@ -2786,9 +2786,10 @@ TEST_F(RuntimeTest, FfiExternIsAValue)
     // it would have been a mis-call. lowerConst now declares the symbol from the
     // callee's own FunctionType, so an extern name is an ordinary function value --
     // which is what passing it as a CALLBACK (RuntimeTest5) needs.
-    expectRunFfi("extern \"C\" fn strlen(s: &i8) -> i64;\n"
+    emitOptLevel_ = 0;
+    expectRunProcFfi("#[link_name = \"strlen\"] extern \"C\" fn cLen(s: &i8) -> i64;\n"
                  "fn main() -> i32 {\n"
-                 "    let f = strlen;\n"
+                 "    let f = cLen;\n"
                  "    if f(\"abc\") != 3 as i64 { ret 1; }\n"
                  "    ret 0;\n"
                  "}\n",

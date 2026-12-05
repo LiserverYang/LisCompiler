@@ -7,6 +7,15 @@
 #include "IR/MIRDeepCopy.hpp"
 #include "IR/MIRPrinter.hpp"
 
+namespace
+{
+void retargetDirectCall(MIRStmtCall &call, std::string name)
+{
+    call.funcName = std::move(name);
+    std::get<MIRConst>(call.callee).value = call.funcName;
+}
+}
+
 std::shared_ptr<Type> MIRMonomorphization::replaceGenericType(std::shared_ptr<Type> origin, std::unordered_map<std::string, std::shared_ptr<Type>> &replaceTable)
 {
     // Delegates to the single TypeContext::substitute. Mono passes strict=true:
@@ -110,8 +119,8 @@ void MIRMonomorphization::collection(MIRFunction *func)
                     if (callStmt->dest.has_value())
                         callStmt->dest->type = replaceGenericType(callStmt->dest->type, localReplaceTable);
 
-                    // The carrier locals that back those operands (callee name-ref
-                    // temp, self-ref arg temps, struct-typed dests) and the assigns
+                    // The carrier locals that back the operands (self-ref arg
+                    // temps, struct-typed dests) and the assigns
                     // that define them.
                     std::unordered_set<size_t> carriers;
                     auto collectRoot = [&carriers](const MIROperand &op)
@@ -121,7 +130,6 @@ void MIRMonomorphization::collection(MIRFunction *func)
                         else if (auto *m = std::get_if<MIRMove>(&op))
                             carriers.insert(m->place.index);
                     };
-                    collectRoot(callStmt->callee);
                     for (const auto &arg : callStmt->args)
                         collectRoot(arg);
                     if (callStmt->dest.has_value())
@@ -137,7 +145,7 @@ void MIRMonomorphization::collection(MIRFunction *func)
                                 if (carriers.count(as->lhs.index))
                                     rewriteRValue(as->rhs, localReplaceTable);
 
-                    callStmt->funcName = info.monoFuncName;
+                    retargetDirectCall(*callStmt, info.monoFuncName);
                     callStmt->genericParams.clear();
                 }
             }
@@ -353,7 +361,7 @@ bool lowerPrimitiveTraitMethod(MIRStmtCall &call, size_t sep, std::optional<MIRS
         else
             return false; // a struct/enum is retargeted to its own method instead
 
-        call.funcName = entry;
+        retargetDirectCall(call, std::move(entry));
         return true;
     }
 
@@ -404,6 +412,7 @@ void MIRMonomorphization::rewriteStatement(MIRStatement &stmt, std::unordered_ma
 
         else if constexpr (std::is_same_v<T, MIRStmtCall>)
         {
+            rewriteOperand(arg.callee, replaceTable);
             for (auto &argOperand : arg.args)
             {
                 rewriteOperand(argOperand, replaceTable);
@@ -483,7 +492,7 @@ void MIRMonomorphization::rewriteStatement(MIRStatement &stmt, std::unordered_ma
                         if (auto ct = std::dynamic_pointer_cast<CustomType>(it->second))
                         {
                             std::string base = ct->getOriginName();
-                            arg.funcName = base + arg.funcName.substr(sep);
+                            retargetDirectCall(arg, base + arg.funcName.substr(sep));
 
                             // If the concrete struct is a GENERIC instantiation
                             // (e.g. Range$i32 of struct Range<T>), the retargeted
@@ -527,8 +536,7 @@ void MIRMonomorphization::rewriteStatement(MIRStatement &stmt, std::unordered_ma
                     generatedMonoFuncs.insert(monoName);
                 }
 
-                arg.funcName = monoName;
-                rewriteOperand(arg.callee, replaceTable);
+                retargetDirectCall(arg, std::move(monoName));
                 arg.genericParams.clear();
             }
         }
