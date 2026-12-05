@@ -781,8 +781,8 @@ void LLVMIRBuilder::lowerCall(FunctionState &fs,
             if constexpr (std::is_same_v<std::decay_t<decltype(operand)>, MIRConst>)
                 return operand.type;
             else
-                return operand.place.type;
-        }, s.callee);
+                return operand.place.type; },
+        s.callee);
     auto externSig = s.isExtern ? std::dynamic_pointer_cast<FunctionType>(calleeType) : nullptr;
     if (externSig)
         for (size_t i = 0; i < args.size() && i < externSig->getParams().size(); ++i)
@@ -942,7 +942,7 @@ void LLVMIRBuilder::lowerCall(FunctionState &fs,
     }
 
     llvm::Function *callee = s.isExtern ? getOrDeclareExternFn(s.funcName, externSig)
-                                       : context->module->getFunction(s.funcName);
+                                        : context->module->getFunction(s.funcName);
     if (!callee)
         throw std::runtime_error("unresolved direct call: " + s.funcName);
 
@@ -1979,8 +1979,7 @@ llvm::Value *LLVMIRBuilder::getStdFilePtr(unsigned stream)
     const char *accessor = nullptr;
     if (target.isOSWindows())
         accessor = "__acrt_iob_func"; // UCRT <stdio.h> macros.
-    else if (target.getArch() == llvm::Triple::riscv32 && target.getVendorName() == "esp" &&
-             target.getOSName() == "elf")
+    else if (target.getArch() == llvm::Triple::riscv32 && target.getVendorName() == "esp" && target.getOSName() == "elf")
         accessor = "lis_esp_idf_file"; // ESP-IDF's per-task streams, resolved by the C shim.
 
     if (accessor)
@@ -2077,8 +2076,7 @@ void LLVMIRBuilder::emitIoCall(FunctionState &fs, const MIRStmtCall &s, const st
         {
             auto *fty = llvm::FunctionType::get(intTy, {intTy, intTy}, false);
             // _O_BINARY from the Windows CRT. The argument is stdin (0) or stdout (1).
-            result = builder_->CreateCall(fty, getOrDeclareLibcFunction("_setmode", fty),
-                {args[0], builder_->getInt32(0x8000)});
+            result = builder_->CreateCall(fty, getOrDeclareLibcFunction("_setmode", fty), {args[0], builder_->getInt32(0x8000)});
         }
     }
     if (result && s.dest.has_value())
@@ -2276,8 +2274,7 @@ void LLVMIRBuilder::emitToStringCall(FunctionState &fs, const MIRStmtCall &s, co
     // digits (see the constant in LLVMIRBuilder.hpp: a large double like 1e100
     // overflows a 64-byte buffer).
     llvm::Function *mallocFn = getOrDeclareMalloc();
-    llvm::Value *buf = builder_->CreateCall(mallocFn->getFunctionType(), mallocFn,
-        {llvm::ConstantInt::get(getSizeType(), TO_STRING_BUF_CAP)});
+    llvm::Value *buf = builder_->CreateCall(mallocFn->getFunctionType(), mallocFn, {llvm::ConstantInt::get(getSizeType(), TO_STRING_BUF_CAP)});
 
     llvm::Function *sprintfFn = getOrDeclareSprintf();
     llvm::Function *strlenFn = getOrDeclareStrlen();

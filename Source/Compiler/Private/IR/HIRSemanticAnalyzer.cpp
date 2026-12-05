@@ -4860,11 +4860,9 @@ bool HIRSemanticAnalyzer::handleIoBuiltin(HIRCall *node, const std::string &name
             if (arg->type && !arg->type->equals(cstr))
                 log(*arg, "builtin '__replace_file' expects CStr paths.");
     }
-    if (name == "__set_stream_binary" && !node->args.empty() &&
-        node->args[0]->type && !node->args[0]->type->equals(i32Ty))
+    if (name == "__set_stream_binary" && !node->args.empty() && node->args[0]->type && !node->args[0]->type->equals(i32Ty))
         log(*node->args[0], "builtin '__set_stream_binary' expects an i32 stream number.");
-    if (name == "__file_is_null" && !node->args.empty() &&
-        node->args[0]->type && node->args[0]->type->getKind() != Type::Kind::Pointer)
+    if (name == "__file_is_null" && !node->args.empty() && node->args[0]->type && node->args[0]->type->getKind() != Type::Kind::Pointer)
         log(*node->args[0], "builtin '__file_is_null' expects a raw file pointer.");
 
     node->type = i32Ty;

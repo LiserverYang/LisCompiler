@@ -27,8 +27,7 @@ public:
         if (!body.returnType)
             fail("missing return type");
 
-        const bool concrete = stage_ == VerificationStage::AfterMonomorphization &&
-                              function_.genericParams.empty();
+        const bool concrete = stage_ == VerificationStage::AfterMonomorphization && function_.genericParams.empty();
         if (concrete)
             verifyConcreteType(body.returnType);
         for (size_t i = 0; i < body.locals.size(); ++i)
@@ -57,13 +56,34 @@ public:
     }
 
     void operator()(const MIRConst &) const {}
-    void operator()(const MIRCopy &value) const { verifyPlace(value.place); }
-    void operator()(const MIRMove &value) const { verifyPlace(value.place); }
-    void operator()(const MIRRValueUse &value) const { std::visit(*this, value.operand); }
-    void operator()(const MIRRValueUnaryOp &value) const { std::visit(*this, value.operand); }
-    void operator()(const MIRRValueCast &value) const { std::visit(*this, value.operand); }
-    void operator()(const MIRRValueRef &value) const { verifyPlace(value.place); }
-    void operator()(const MIRRValueAddrOf &value) const { verifyPlace(value.place); }
+    void operator()(const MIRCopy &value) const
+    {
+        verifyPlace(value.place);
+    }
+    void operator()(const MIRMove &value) const
+    {
+        verifyPlace(value.place);
+    }
+    void operator()(const MIRRValueUse &value) const
+    {
+        std::visit(*this, value.operand);
+    }
+    void operator()(const MIRRValueUnaryOp &value) const
+    {
+        std::visit(*this, value.operand);
+    }
+    void operator()(const MIRRValueCast &value) const
+    {
+        std::visit(*this, value.operand);
+    }
+    void operator()(const MIRRValueRef &value) const
+    {
+        verifyPlace(value.place);
+    }
+    void operator()(const MIRRValueAddrOf &value) const
+    {
+        verifyPlace(value.place);
+    }
 
     void operator()(const MIRRValueBinaryOp &value) const
     {
@@ -105,15 +125,20 @@ public:
         std::visit(*this, call.callee);
         for (const auto &argument : call.args)
             std::visit(*this, argument);
-        if (stage_ == VerificationStage::AfterMonomorphization &&
-            function_.genericParams.empty() && !call.genericParams.empty())
+        if (stage_ == VerificationStage::AfterMonomorphization && function_.genericParams.empty() && !call.genericParams.empty())
             fail("uninstantiated call to " + call.funcName);
     }
 
-    void operator()(const MIRStmtDrop &statement) const { verifyPlace(statement.place); }
+    void operator()(const MIRStmtDrop &statement) const
+    {
+        verifyPlace(statement.place);
+    }
     void operator()(const MIRStmtNop &) const {}
 
-    void operator()(const MIRTermGoto &term) const { verifyTarget(term.target); }
+    void operator()(const MIRTermGoto &term) const
+    {
+        verifyTarget(term.target);
+    }
     void operator()(const MIRTermBranch &term) const
     {
         std::visit(*this, term.cond);
@@ -149,8 +174,7 @@ private:
         const char *stage = stage_ == VerificationStage::BeforeBorrowCheck
                                 ? "before borrow checking"
                                 : "after monomorphization";
-        throw std::runtime_error("MIR verification failed " + std::string(stage) +
-                                 " in " + where + ": " + std::string(message));
+        throw std::runtime_error("MIR verification failed " + std::string(stage) + " in " + where + ": " + std::string(message));
     }
 
     void verifyTarget(BasicBlockId target) const
@@ -212,7 +236,7 @@ private:
         }
     }
 };
-}
+} // namespace
 
 void verify(const MIRProgram &program, VerificationStage stage)
 {
@@ -223,4 +247,4 @@ void verify(const MIRProgram &program, VerificationStage stage)
         BodyVerifier(*function, stage).run();
     }
 }
-}
+} // namespace mir

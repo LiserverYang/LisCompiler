@@ -15,7 +15,7 @@ void retargetDirectCall(MIRStmtCall &call, std::string name)
     call.funcName = std::move(name);
     std::get<MIRConst>(call.callee).value = call.funcName;
 }
-}
+} // namespace
 
 std::shared_ptr<Type> MIRMonomorphization::replaceGenericType(std::shared_ptr<Type> origin, std::unordered_map<std::string, std::shared_ptr<Type>> &replaceTable)
 {

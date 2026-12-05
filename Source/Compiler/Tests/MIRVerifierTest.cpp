@@ -1,5 +1,5 @@
-#include "RuntimeTestFixture.hpp"
 #include "IR/MIRVerifier.hpp"
+#include "RuntimeTestFixture.hpp"
 
 #include <stdexcept>
 
@@ -13,11 +13,10 @@ MIRProgram programWithEmptyMain()
     function->body.funcName = function->name;
     function->body.returnType = type;
     function->body.locals.push_back(MIRLocal{.index = 0, .name = "_0", .type = type});
-    function->body.blocks.push_back(MIRBasicBlock{.id = 0, .label = "entry",
-        .terminator = MIRTermReturn{}});
+    function->body.blocks.push_back(MIRBasicBlock{.id = 0, .label = "entry", .terminator = MIRTermReturn{}});
     return MIRProgram{.functions = {std::move(function)}};
 }
-}
+} // namespace
 
 TEST(MIRVerifierTest, RejectsInvalidControlFlowAndLocals)
 {

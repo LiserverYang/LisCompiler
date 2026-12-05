@@ -364,12 +364,14 @@ impt vec { Vec };
 fn main() -> i32
 {
     let bytes = Vec<i8>::new();
-    match write_file()" + literal + R"(, &bytes) {
+    match write_file()"
+                      + literal + R"(, &bytes) {
         Ok(_) => { ret 1; },
         Err(_) => { ret 0; }
     }
 }
-)", 0);
+)",
+        0);
     auto read = [](const fs::path &file)
     {
         std::ifstream in(file, std::ios::binary);

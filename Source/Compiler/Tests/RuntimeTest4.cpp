@@ -2788,11 +2788,11 @@ TEST_F(RuntimeTest, FfiExternIsAValue)
     // which is what passing it as a CALLBACK (RuntimeTest5) needs.
     emitOptLevel_ = 0;
     expectRunProcFfi("#[link_name = \"strlen\"] extern \"C\" fn cLen(s: &i8) -> i64;\n"
-                 "fn main() -> i32 {\n"
-                 "    let f = cLen;\n"
-                 "    if f(\"abc\") != 3 as i64 { ret 1; }\n"
-                 "    ret 0;\n"
-                 "}\n",
+                     "fn main() -> i32 {\n"
+                     "    let f = cLen;\n"
+                     "    if f(\"abc\") != 3 as i64 { ret 1; }\n"
+                     "    ret 0;\n"
+                     "}\n",
         0);
 }
 

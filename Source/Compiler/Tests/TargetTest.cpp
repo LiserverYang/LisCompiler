@@ -261,7 +261,8 @@ fn main() -> i32
     println();
     ret 0;
 }
-)", ""));
+)",
+        ""));
 
     const auto &module = *lastCompile_->module;
     const auto *malloc = module.getFunction("malloc");
