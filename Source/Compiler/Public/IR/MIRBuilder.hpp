@@ -317,6 +317,7 @@ private:
      */
     MIROperand placeToOperand(MIRPlace place);
     MIROperand exprToOperand(HIRExpr *expr);
+    MIRPlace evaluateOperand(HIRExpr *expr);
 
     // ── local / temp management ───────────────────────────────────────────────
     size_t newLocal(const std::string &name,

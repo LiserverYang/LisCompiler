@@ -606,6 +606,21 @@ MIROperand MIRBuilder::exprToOperand(HIRExpr *expr)
     return placeToOperand(std::move(p));
 }
 
+MIRPlace MIRBuilder::evaluateOperand(HIRExpr *expr)
+{
+    MIRPlace place = buildExpr(expr);
+    if (isCopyType(place.type) || place.type->isPointerLike())
+        return place;
+    if (place.base == PlaceBase::Local && place.projections.empty() && body_->locals[place.index].isTemp)
+        return place;
+
+    // Move the value now so later operands cannot use its old place. The
+    // temporary still owns it if a later operand returns through '?'.
+    MIRPlace value = makeTempPlace(place.type);
+    emitAssign(value, MIRRValueUse{placeToOperand(std::move(place))});
+    return value;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // BinaryOp kind conversion
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2280,7 +2295,7 @@ MIRPlace MIRBuilder::buildTry(HIRTry *node)
 
 MIRPlace MIRBuilder::buildCall(HIRCall *call)
 {
-    // 1. Lower each argument expression into an operand.
+    // 1. Evaluate the arguments, keeping owned values live until the call.
     //
     // `__sizeof(x)` is a TYPE query: codegen only reads the loaded value type,
     // so its argument must not be consumed. Lower it as a COPY even when the
@@ -2328,15 +2343,10 @@ MIRPlace MIRBuilder::buildCall(HIRCall *call)
             return makeTempPlace(context->typeContext->getPrimitive(PrimitiveType::PrimKind::VOID));
         }
     }
-    std::vector<MIROperand> args;
-    args.reserve(call->args.size());
+    std::vector<MIRPlace> evaluatedArgs;
+    evaluatedArgs.reserve(call->args.size());
     for (auto &arg : call->args)
-    {
-        if (sizeofBuiltin)
-            args.push_back(MIRCopy{.place = buildExpr(arg.get())});
-        else
-            args.push_back(exprToOperand(arg.get()));
-    }
+        evaluatedArgs.push_back(sizeofBuiltin ? buildExpr(arg.get()) : evaluateOperand(arg.get()));
 
     // 2. Lower the callee expression to a place / name.
     std::string funcName;
@@ -2367,6 +2377,17 @@ MIRPlace MIRBuilder::buildCall(HIRCall *call)
         MIRPlace p = buildExpr(call->callee.get());
         return placeToOperand(p);
     }();
+
+    // The call can take ownership only after every operand has been evaluated.
+    std::vector<MIROperand> args;
+    args.reserve(evaluatedArgs.size());
+    for (auto &place : evaluatedArgs)
+    {
+        if (sizeofBuiltin)
+            args.emplace_back(MIRCopy{.place = std::move(place)});
+        else
+            args.push_back(placeToOperand(std::move(place)));
+    }
 
     // ── Builtin `assert` ────────────────────────────────────────────────────
     // Not a call: a conditional divergence. The condition branches to a fail
@@ -2628,11 +2649,15 @@ MIRPlace MIRBuilder::buildArrayLiteral(HIRArrayLiteral *al)
 
 MIRPlace MIRBuilder::buildStructInit(HIRStructInit *si)
 {
-    std::vector<std::pair<std::string, MIROperand>> fields;
-    fields.reserve(si->members.size());
+    std::vector<MIRPlace> evaluatedFields;
+    evaluatedFields.reserve(si->members.size());
+    for (const auto &member : si->members)
+        evaluatedFields.push_back(evaluateOperand(member.second.get()));
 
-    for (auto &[fname, fexpr] : si->members)
-        fields.push_back({fname, exprToOperand(fexpr.get())});
+    std::vector<std::pair<std::string, MIROperand>> fields;
+    fields.reserve(evaluatedFields.size());
+    for (size_t i = 0; i < evaluatedFields.size(); ++i)
+        fields.emplace_back(si->members[i].first, placeToOperand(std::move(evaluatedFields[i])));
 
     // Use the *resolved* (possibly instantiated) type's name: for a generic
     // struct like Option<T>, si->type is the mangled instantiation (Option$i32),
@@ -2678,8 +2703,13 @@ MIRPlace MIRBuilder::buildVariantInit(HIRVariantInit *vi)
     tagConst.type = context->typeContext->getPrimitive(PrimitiveType::PrimKind::I32);
     fields.push_back({"__tag", MIROperand(tagConst)});
 
-    for (size_t i = 0; i < vi->args.size(); ++i)
-        fields.push_back({vi->variantName + "_" + std::to_string(i), exprToOperand(vi->args[i].get())});
+    std::vector<MIRPlace> evaluatedFields;
+    evaluatedFields.reserve(vi->args.size());
+    for (const auto &arg : vi->args)
+        evaluatedFields.push_back(evaluateOperand(arg.get()));
+    for (size_t i = 0; i < evaluatedFields.size(); ++i)
+        fields.emplace_back(vi->variantName + "_" + std::to_string(i),
+            placeToOperand(std::move(evaluatedFields[i])));
 
     MIRPlace tmp = makeTempPlace(vi->type);
     emitAssign(tmp, MIRRValueStructInit{
