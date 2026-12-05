@@ -53,7 +53,7 @@ void Emitter::initTargetMachine()
     // The relocation model rides along: a bare-metal target gets the static one
     // (see resolveTarget), everything else stays position independent.
     tm_.reset(targetInfo->createTargetMachine(
-        target.triple, target.cpu, target.features, to, target.reloc, llvm::CodeModel::Small, cgOpt));
+        target.triple, target.cpu, target.features, to, target.reloc, target.codeModel, cgOpt));
     if (!tm_)
         throw std::runtime_error("Failed to create TargetMachine for: " + target.triple);
 }

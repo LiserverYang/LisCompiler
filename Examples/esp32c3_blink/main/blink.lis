@@ -1,0 +1,21 @@
+impt runtime_check { check_runtime };
+
+extern "C" fn gpio_set_level(pin: i32, level: i32) -> i32;
+extern "C" fn lis_delay_ms(milliseconds: i32);
+
+export fn lis_runtime_check() -> i32
+{
+    ret check_runtime();
+}
+
+export fn lis_blink_cycle(pin: i32) -> i32
+{
+    let on = gpio_set_level(pin, 1);
+    if on != 0 { ret on; }
+    lis_delay_ms(500);
+
+    let off = gpio_set_level(pin, 0);
+    if off != 0 { ret off; }
+    lis_delay_ms(500);
+    ret 0;
+}

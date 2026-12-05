@@ -14,6 +14,7 @@
 #include "Core/CompilePipeline.hpp"
 #include "Core/TargetInit.hpp"
 
+#include <llvm/BinaryFormat/ELF.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Target/TargetMachine.h>
@@ -207,4 +208,77 @@ TEST_F(RuntimeTest, Aarch64EmitsElf64Object)
     EXPECT_EQ(elf.machine, 183) << "EM_AARCH64";
     const llvm::DataLayout layout{lastCompile_->module->getDataLayoutStr()};
     EXPECT_EQ(layout.getPointerSizeInBits(0), 64u);
+}
+
+TEST_F(RuntimeTest, Esp32C3EmitsRv32ObjectWithCInteroperability)
+{
+    targetTriple_ = "riscv32-unknown-elf";
+    targetCpu_ = "generic-rv32";
+    targetFeatures_ = "+m,+c,+zicsr,+zifencei";
+    ffiForThisTest_ = true;
+    ASSERT_TRUE(compile(R"(
+extern "C" fn gpio_set_level(pin: i32, level: i32) -> i32;
+export fn lis_set_led(pin: i32) -> i32 { ret gpio_set_level(pin, 1); }
+)",
+        ""));
+
+    const ElfHeaderInfo elf = elfHeaderOf(objPath);
+    EXPECT_EQ(elf.elfClass, llvm::ELF::ELFCLASS32);
+    EXPECT_EQ(elf.machine, llvm::ELF::EM_RISCV);
+    const std::string object = readFileBytes(objPath);
+    ASSERT_GE(object.size(), sizeof(llvm::ELF::Elf32_Ehdr));
+    const auto flags = static_cast<unsigned char>(object[36]);
+    EXPECT_EQ(flags & llvm::ELF::EF_RISCV_RVC, llvm::ELF::EF_RISCV_RVC);
+    EXPECT_EQ(flags & llvm::ELF::EF_RISCV_FLOAT_ABI, llvm::ELF::EF_RISCV_FLOAT_ABI_SOFT);
+    EXPECT_EQ(lastCompile_->module->getDataLayout().getPointerSizeInBits(), 32u);
+
+    const auto *exported = lastCompile_->module->getFunction("lis_set_led");
+    ASSERT_NE(exported, nullptr);
+    EXPECT_EQ(exported->getLinkage(), llvm::GlobalValue::ExternalLinkage);
+    const auto *imported = lastCompile_->module->getFunction("gpio_set_level");
+    ASSERT_NE(imported, nullptr);
+    EXPECT_TRUE(imported->isDeclaration());
+}
+
+TEST_F(RuntimeTest, Esp32C3UsesIlp32LibcAndIdfStreams)
+{
+    targetTriple_ = "riscv32-esp-elf";
+    targetCpu_ = "generic-rv32";
+    targetFeatures_ = "+m,+c,+zicsr,+zifencei";
+    emitOptLevel_ = 0;
+    ASSERT_TRUE(compile(R"(
+impt io { print, println, read_i32 };
+impt string { String };
+
+fn main() -> i32
+{
+    let n = read_i32();
+    if n < 0 { panic("negative number"); }
+    let mut s = String::from_lit("value: ");
+    let digits = to_string_i32(n);
+    s.push_str(digits.to_cstr());
+    print(s);
+    println();
+    ret 0;
+}
+)", ""));
+
+    const auto &module = *lastCompile_->module;
+    const auto *malloc = module.getFunction("malloc");
+    const auto *memcpy = module.getFunction("memcpy");
+    const auto *strlen = module.getFunction("strlen");
+    const auto *fwrite = module.getFunction("fwrite");
+    const auto *stream = module.getFunction("lis_esp_idf_file");
+    ASSERT_TRUE(malloc && memcpy && strlen && fwrite && stream);
+    EXPECT_TRUE(malloc->getFunctionType()->getParamType(0)->isIntegerTy(32));
+    EXPECT_TRUE(memcpy->getFunctionType()->getParamType(2)->isIntegerTy(32));
+    EXPECT_TRUE(strlen->getReturnType()->isIntegerTy(32));
+    EXPECT_TRUE(fwrite->getReturnType()->isIntegerTy(32));
+    EXPECT_TRUE(fwrite->getFunctionType()->getParamType(1)->isIntegerTy(32));
+    EXPECT_TRUE(fwrite->getFunctionType()->getParamType(2)->isIntegerTy(32));
+    EXPECT_TRUE(stream->getReturnType()->isPointerTy());
+    EXPECT_TRUE(stream->getFunctionType()->getParamType(0)->isIntegerTy(32));
+    EXPECT_EQ(module.getFunction("__acrt_iob_func"), nullptr);
+    for (const char *name : {"stdin", "stdout", "stderr"})
+        EXPECT_EQ(module.getNamedGlobal(name), nullptr);
 }

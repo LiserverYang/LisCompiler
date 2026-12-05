@@ -24,14 +24,16 @@
 // llvm/Support/TargetSelect.h declares <Arch>TargetInfo/Target/TargetMC for every
 // target in this install's Targets.def (at global scope, which is exactly how
 // InitializeAllTargetInfos() calls them). The AsmPrinter/AsmParser entry points are
-// generated from AsmPrinters.def/AsmParsers.def instead, so the two architectures
-// lisc can build for are declared here. The names are the symbols in the archives
+// generated from AsmPrinters.def/AsmParsers.def instead, so the cross targets
+// lisc registers are declared here. The names are the symbols in the archives
 // (checked with llvm-nm: LLVMInitializeARMAsmPrinter in LLVMARMCodeGen.lib,
 // LLVMInitializeARMAsmParser in LLVMARMAsmParser.lib, same for AArch64).
 extern "C" void LLVMInitializeARMAsmPrinter();
 extern "C" void LLVMInitializeARMAsmParser();
 extern "C" void LLVMInitializeAArch64AsmPrinter();
 extern "C" void LLVMInitializeAArch64AsmParser();
+extern "C" void LLVMInitializeRISCVAsmPrinter();
+extern "C" void LLVMInitializeRISCVAsmParser();
 
 /// Register the targets `--target` can name, not just the native one.
 ///
@@ -58,7 +60,7 @@ inline void initLLVMTargetsOnce()
     llvm::InitializeNativeTargetAsmPrinter();
     llvm::InitializeNativeTargetAsmParser();
 
-    // The embedded ones, for --target thumbv7m-none-eabi / aarch64-*-*.
+    // Cross targets for ARM, AArch64 and RISC-V.
     LLVMInitializeARMTargetInfo();
     LLVMInitializeARMTarget();
     LLVMInitializeARMTargetMC();
@@ -70,6 +72,12 @@ inline void initLLVMTargetsOnce()
     LLVMInitializeAArch64TargetMC();
     LLVMInitializeAArch64AsmPrinter();
     LLVMInitializeAArch64AsmParser();
+
+    LLVMInitializeRISCVTargetInfo();
+    LLVMInitializeRISCVTarget();
+    LLVMInitializeRISCVTargetMC();
+    LLVMInitializeRISCVAsmPrinter();
+    LLVMInitializeRISCVAsmParser();
 }
 
 /// What the pipeline has to agree on: the triple the module claims, the data layout
@@ -84,6 +92,7 @@ struct ResolvedTarget
     std::string cpu;
     std::string features;
     llvm::Reloc::Model reloc = llvm::Reloc::PIC_;
+    llvm::CodeModel::Model codeModel = llvm::CodeModel::Small;
 
     /// The requested triple was the host's (or absent): the host CPU and feature
     /// detection were used, and the module could be linked by the host toolchain.
@@ -135,15 +144,18 @@ inline ResolvedTarget resolveTarget(
     }
     else
     {
+        const llvm::Triple triple(out.triple);
         out.cpu = requestedCpu.empty() ? "generic" : requestedCpu;
         out.features = requestedFeatures;
-        const llvm::Triple triple(out.triple);
         out.reloc = triple.getOS() == llvm::Triple::UnknownOS ? llvm::Reloc::Static : llvm::Reloc::PIC_;
+        // Bare-metal RV32 uses PC-relative (medany) addressing, as in ESP-IDF.
+        if (triple.getArch() == llvm::Triple::riscv32 && out.reloc == llvm::Reloc::Static)
+            out.codeModel = llvm::CodeModel::Medium;
     }
 
     llvm::TargetOptions to;
     std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(
-        out.triple, out.cpu, out.features, to, out.reloc, llvm::CodeModel::Small, llvm::CodeGenOptLevel::Default));
+        out.triple, out.cpu, out.features, to, out.reloc, out.codeModel, llvm::CodeGenOptLevel::Default));
     if (!tm)
         throw ArgParseError("cannot create a target machine for '" + out.triple + "'");
     out.dataLayout = tm->createDataLayout().getStringRepresentation();

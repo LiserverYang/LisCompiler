@@ -1775,37 +1775,6 @@ llvm::Function *LLVMIRBuilder::getOrDeclarePrintf()
         context->module.get());
 }
 
-// ── Builtin input: read_line / read_int / read_f64 ───────────────────────────
-
-llvm::Function *LLVMIRBuilder::getOrDeclareAcrtIobFunc()
-{
-    if (auto *fn = context->module->getFunction("__acrt_iob_func"))
-        return fn;
-    // FILE* __acrt_iob_func(unsigned int fd)  [MinGW UCRT's stdin macro]
-    llvm::FunctionType *fty = llvm::FunctionType::get(
-        llvm::PointerType::getUnqual(ctx_),
-        {llvm::Type::getInt32Ty(ctx_)},
-        /*isVarArg=*/false);
-    return llvm::Function::Create(fty,
-        llvm::GlobalValue::ExternalLinkage,
-        "__acrt_iob_func",
-        context->module.get());
-}
-
-llvm::GlobalVariable *LLVMIRBuilder::getOrDeclareStdin()
-{
-    if (auto *g = context->module->getNamedGlobal("stdin"))
-        return g;
-    // FILE* stdin — an external global holding a FILE* (glibc & friends; NOT
-    // MinGW, where stdin is a macro → see getOrDeclareAcrtIobFunc).
-    return new llvm::GlobalVariable(*context->module,
-        llvm::PointerType::getUnqual(ctx_),
-        /*isConstant=*/false,
-        llvm::GlobalValue::ExternalLinkage,
-        nullptr,
-        "stdin");
-}
-
 // ── Builtin heap: __alloc / __free / __memcpy / __strlen ─────────────────────
 
 bool LLVMIRBuilder::isHeapBuiltin(const std::string &name)
@@ -1829,12 +1798,17 @@ void LLVMIRBuilder::emitPtrBuiltin(FunctionState &fs, const MIRStmtCall &s, cons
         storePlace(fs, *s.dest, args[0]);
 }
 
+llvm::IntegerType *LLVMIRBuilder::getSizeType() const
+{
+    return context->module->getDataLayout().getIntPtrType(ctx_);
+}
+
 llvm::Function *LLVMIRBuilder::getOrDeclareMalloc()
 {
-    // void* malloc(size_t n)  (n passed as i32, widened at the call site)
+    // void* malloc(size_t n)
     return getOrDeclareLibcFunction("malloc",
         llvm::FunctionType::get(
-            llvm::PointerType::getUnqual(ctx_), {llvm::Type::getInt64Ty(ctx_)},
+            llvm::PointerType::getUnqual(ctx_), {getSizeType()},
             /*isVarArg=*/false));
 }
 
@@ -1853,7 +1827,7 @@ llvm::Function *LLVMIRBuilder::getOrDeclareMemcpy()
     return getOrDeclareLibcFunction("memcpy",
         llvm::FunctionType::get(
             llvm::PointerType::getUnqual(ctx_),
-            {llvm::PointerType::getUnqual(ctx_), llvm::PointerType::getUnqual(ctx_), llvm::Type::getInt64Ty(ctx_)},
+            {llvm::PointerType::getUnqual(ctx_), llvm::PointerType::getUnqual(ctx_), getSizeType()},
             /*isVarArg=*/false));
 }
 
@@ -1862,7 +1836,7 @@ llvm::Function *LLVMIRBuilder::getOrDeclareStrlen()
     // size_t strlen(const char* s)
     return getOrDeclareLibcFunction("strlen",
         llvm::FunctionType::get(
-            llvm::Type::getInt64Ty(ctx_), {llvm::PointerType::getUnqual(ctx_)},
+            getSizeType(), {llvm::PointerType::getUnqual(ctx_)},
             /*isVarArg=*/false));
 }
 
@@ -1881,7 +1855,7 @@ void LLVMIRBuilder::emitHeapCall(FunctionState &fs, const MIRStmtCall &s, const 
     if (s.funcName == "__alloc")
     {
         llvm::Function *mallocFn = getOrDeclareMalloc();
-        llvm::Value *size = builder_->CreateSExt(args[0], llvm::Type::getInt64Ty(ctx_));
+        llvm::Value *size = builder_->CreateSExtOrTrunc(args[0], getSizeType());
         llvm::Value *ptr = builder_->CreateCall(mallocFn->getFunctionType(), mallocFn, {size});
         if (s.dest.has_value())
             storePlace(fs, *s.dest, ptr);
@@ -1894,7 +1868,7 @@ void LLVMIRBuilder::emitHeapCall(FunctionState &fs, const MIRStmtCall &s, const 
     else if (s.funcName == "__memcpy")
     {
         llvm::Function *memcpyFn = getOrDeclareMemcpy();
-        llvm::Value *n = builder_->CreateSExt(args[2], llvm::Type::getInt64Ty(ctx_));
+        llvm::Value *n = builder_->CreateSExtOrTrunc(args[2], getSizeType());
         llvm::Value *res = builder_->CreateCall(memcpyFn->getFunctionType(), memcpyFn, {args[0], args[1], n});
         if (s.dest.has_value())
             storePlace(fs, *s.dest, res);
@@ -1903,7 +1877,7 @@ void LLVMIRBuilder::emitHeapCall(FunctionState &fs, const MIRStmtCall &s, const 
     {
         llvm::Function *strlenFn = getOrDeclareStrlen();
         llvm::Value *len = builder_->CreateCall(strlenFn->getFunctionType(), strlenFn, {args[0]});
-        llvm::Value *len32 = builder_->CreateTrunc(len, llvm::Type::getInt32Ty(ctx_));
+        llvm::Value *len32 = builder_->CreateZExtOrTrunc(len, builder_->getInt32Ty());
         if (s.dest.has_value())
             storePlace(fs, *s.dest, len32);
     }
@@ -1943,8 +1917,8 @@ void LLVMIRBuilder::emitStrBuiltinCall(FunctionState &fs,
     {
         llvm::Function *strlenFn = getOrDeclareStrlen();
         llvm::Value *len = builder_->CreateCall(strlenFn->getFunctionType(), strlenFn, {a});
-        // size_t (i64) → i32: i32 is the language's index/length type.
-        result = builder_->CreateTrunc(len, llvm::Type::getInt32Ty(ctx_), "strlen");
+        // i32 is the language's index/length type.
+        result = builder_->CreateZExtOrTrunc(len, builder_->getInt32Ty(), "strlen");
     }
     else // str_cmp — libc strcmp semantics: < 0, 0, > 0
     {
@@ -1982,11 +1956,10 @@ llvm::Function *LLVMIRBuilder::getOrDeclareFgetc()
 llvm::Function *LLVMIRBuilder::getOrDeclareFwrite()
 {
     // size_t fwrite(const void* ptr, size_t size, size_t n, FILE* stream)
+    auto *sizeTy = getSizeType();
+    auto *ptrTy = llvm::PointerType::getUnqual(ctx_);
     return getOrDeclareLibcFunction("fwrite",
-        llvm::FunctionType::get(
-            llvm::Type::getInt64Ty(ctx_),
-            {llvm::PointerType::getUnqual(ctx_), llvm::Type::getInt64Ty(ctx_), llvm::Type::getInt64Ty(ctx_), llvm::PointerType::getUnqual(ctx_)},
-            /*isVarArg=*/false));
+        llvm::FunctionType::get(sizeTy, {ptrTy, sizeTy, sizeTy, ptrTy}, /*isVarArg=*/false));
 }
 
 llvm::Function *LLVMIRBuilder::getOrDeclareFflush()
@@ -1999,41 +1972,42 @@ llvm::Function *LLVMIRBuilder::getOrDeclareFflush()
             /*isVarArg=*/false));
 }
 
-llvm::Value *LLVMIRBuilder::getStdinFilePtr()
+llvm::Value *LLVMIRBuilder::getStdFilePtr(unsigned stream)
 {
-    // Same split as stderr/stdout below: MinGW/UCRT exposes the standard streams
-    // through __acrt_iob_func (no data symbol); other libcs export globals.
-#ifdef _WIN32
-    llvm::Function *iob = getOrDeclareAcrtIobFunc();
-    return builder_->CreateCall(iob->getFunctionType(), iob, {llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 0)});
-#else
-    llvm::GlobalVariable *g = getOrDeclareStdin();
-    return builder_->CreateLoad(llvm::PointerType::getUnqual(ctx_), g);
-#endif
-}
+    const llvm::Triple target(context->module->getTargetTriple());
+    auto *ptrTy = llvm::PointerType::getUnqual(ctx_);
+    const char *accessor = nullptr;
+    if (target.isOSWindows())
+        accessor = "__acrt_iob_func"; // UCRT <stdio.h> macros.
+    else if (target.getArch() == llvm::Triple::riscv32 && target.getVendorName() == "esp" &&
+             target.getOSName() == "elf")
+        accessor = "lis_esp_idf_file"; // ESP-IDF's per-task streams, resolved by the C shim.
 
-llvm::Value *LLVMIRBuilder::getStdoutFilePtr()
-{
-#ifdef _WIN32
-    llvm::Function *iob = getOrDeclareAcrtIobFunc();
-    return builder_->CreateCall(iob->getFunctionType(), iob, {llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 1)});
-#else
-    llvm::GlobalVariable *g = context->module->getNamedGlobal("stdout");
+    if (accessor)
+    {
+        auto *fty = llvm::FunctionType::get(ptrTy, {builder_->getInt32Ty()}, /*isVarArg=*/false);
+        auto *fn = getOrDeclareLibcFunction(accessor, fty);
+        return builder_->CreateCall(fty, fn, {builder_->getInt32(stream)});
+    }
+
+    static constexpr const char *names[] = {"stdin", "stdout", "stderr"};
+    assert(stream < 3);
+    const char *name = names[stream];
+    llvm::GlobalVariable *g = context->module->getNamedGlobal(name);
     if (!g)
         g = new llvm::GlobalVariable(*context->module,
-            llvm::PointerType::getUnqual(ctx_),
+            ptrTy,
             /*isConstant=*/false,
             llvm::GlobalValue::ExternalLinkage,
             nullptr,
-            "stdout");
-    return builder_->CreateLoad(llvm::PointerType::getUnqual(ctx_), g);
-#endif
+            name);
+    return builder_->CreateLoad(ptrTy, g);
 }
 
 void LLVMIRBuilder::emitFlushStdout()
 {
     llvm::Function *fflushFn = getOrDeclareFflush();
-    builder_->CreateCall(fflushFn->getFunctionType(), fflushFn, {getStdoutFilePtr()});
+    builder_->CreateCall(fflushFn->getFunctionType(), fflushFn, {getStdFilePtr(1)});
 }
 
 void LLVMIRBuilder::emitIoCall(FunctionState &fs, const MIRStmtCall &s, const std::vector<llvm::Value *> &args)
@@ -2041,23 +2015,23 @@ void LLVMIRBuilder::emitIoCall(FunctionState &fs, const MIRStmtCall &s, const st
     if (s.funcName == "__read_byte")
     {
         llvm::Function *fgetcFn = getOrDeclareFgetc();
-        llvm::Value *byte = builder_->CreateCall(fgetcFn->getFunctionType(), fgetcFn, {getStdinFilePtr()});
+        llvm::Value *byte = builder_->CreateCall(fgetcFn->getFunctionType(), fgetcFn, {getStdFilePtr(0)});
         if (s.dest.has_value())
             storePlace(fs, *s.dest, byte);
     }
     else if (s.funcName == "__write")
     {
         llvm::Function *fwriteFn = getOrDeclareFwrite();
-        llvm::Type *i64Ty = llvm::Type::getInt64Ty(ctx_);
+        auto *sizeTy = getSizeType();
         // fwrite(ptr, 1, n, stdout): the length is the language's i32.
-        llvm::Value *n = args.size() > 1 ? builder_->CreateSExt(args[1], i64Ty)
-                                         : llvm::ConstantInt::get(i64Ty, 0);
+        llvm::Value *n = args.size() > 1 ? builder_->CreateSExtOrTrunc(args[1], sizeTy)
+                                         : llvm::ConstantInt::get(sizeTy, 0);
         llvm::Value *ptr = args.empty() ? llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(ctx_))
                                         : args[0];
         // Explicit vector: a braced list of mixed Constant*/Value* does not
         // deduce to ArrayRef<Value*>.
         std::vector<llvm::Value *> writeArgs{
-            ptr, llvm::ConstantInt::get(i64Ty, 1), n, getStdoutFilePtr()};
+            ptr, llvm::ConstantInt::get(sizeTy, 1), n, getStdFilePtr(1)};
         builder_->CreateCall(fwriteFn->getFunctionType(), fwriteFn, writeArgs);
     }
     else if (s.funcName == "__flush")
@@ -2173,31 +2147,10 @@ llvm::Function *LLVMIRBuilder::getOrDeclareFprintf()
             /*isVarArg=*/true));
 }
 
-llvm::Value *LLVMIRBuilder::getStderrFilePtr()
-{
-    // Same split as getStdinFilePtr / getStdoutFilePtr: MinGW/UCRT exposes stderr
-    // as the macro `__acrt_iob_func(2)` (no `stderr` data symbol → linking
-    // against one fails); other libcs export a global.
-#ifdef _WIN32
-    llvm::Function *iob = getOrDeclareAcrtIobFunc();
-    return builder_->CreateCall(iob->getFunctionType(), iob, {llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 2)});
-#else
-    llvm::GlobalVariable *g = context->module->getNamedGlobal("stderr");
-    if (!g)
-        g = new llvm::GlobalVariable(*context->module,
-            llvm::PointerType::getUnqual(ctx_),
-            /*isConstant=*/false,
-            llvm::GlobalValue::ExternalLinkage,
-            nullptr,
-            "stderr");
-    return builder_->CreateLoad(llvm::PointerType::getUnqual(ctx_), g);
-#endif
-}
-
 void LLVMIRBuilder::emitPanicMessage(llvm::Value *msgPtr)
 {
     llvm::Function *fprintfFn = getOrDeclareFprintf();
-    llvm::Value *stream = getStderrFilePtr();
+    llvm::Value *stream = getStdFilePtr(2);
     llvm::Value *fmt = builder_->CreateGlobalStringPtr("panicked: %s\n", ".panicfmt");
     builder_->CreateCall(fprintfFn->getFunctionType(), fprintfFn, {stream, fmt, msgPtr});
 
@@ -2229,7 +2182,7 @@ void LLVMIRBuilder::emitAssertFailCall(FunctionState &fs,
                                        : builder_->CreateGlobalStringPtr("", ".assertmsg");
 
     llvm::Function *fprintfFn = getOrDeclareFprintf();
-    llvm::Value *stream = getStderrFilePtr();
+    llvm::Value *stream = getStdFilePtr(2);
     llvm::Value *fmt = builder_->CreateGlobalStringPtr("%s: assertion failed: %s\n", ".assertfmt");
     builder_->CreateCall(fprintfFn->getFunctionType(), fprintfFn, {stream, fmt, loc, msg});
 
@@ -2278,7 +2231,8 @@ void LLVMIRBuilder::emitToStringCall(FunctionState &fs, const MIRStmtCall &s, co
     // digits (see the constant in LLVMIRBuilder.hpp: a large double like 1e100
     // overflows a 64-byte buffer).
     llvm::Function *mallocFn = getOrDeclareMalloc();
-    llvm::Value *buf = builder_->CreateCall(mallocFn->getFunctionType(), mallocFn, {llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), TO_STRING_BUF_CAP)});
+    llvm::Value *buf = builder_->CreateCall(mallocFn->getFunctionType(), mallocFn,
+        {llvm::ConstantInt::get(getSizeType(), TO_STRING_BUF_CAP)});
 
     llvm::Function *sprintfFn = getOrDeclareSprintf();
     llvm::Function *strlenFn = getOrDeclareStrlen();
@@ -2318,7 +2272,7 @@ void LLVMIRBuilder::emitToStringCall(FunctionState &fs, const MIRStmtCall &s, co
     builder_->CreateCall(sprintfFn->getFunctionType(), sprintfFn, sprintfArgs);
 
     llvm::Value *len = builder_->CreateCall(strlenFn->getFunctionType(), strlenFn, {buf});
-    llvm::Value *len32 = builder_->CreateTrunc(len, llvm::Type::getInt32Ty(ctx_));
+    llvm::Value *len32 = builder_->CreateZExtOrTrunc(len, builder_->getInt32Ty());
 
     // Build the String struct { data, len, cap } and store it into the dest.
     if (s.dest.has_value())

@@ -1,0 +1,11 @@
+menu "Lis blink example"
+
+    config LIS_BLINK_GPIO
+        int "GPIO for the external LED"
+        range 0 21
+        default 4
+        help
+            Select a free output pin exposed by your board. Connect a plain
+            LED with a series resistor to this GPIO and ground.
+
+endmenu

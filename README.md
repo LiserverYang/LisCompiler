@@ -77,7 +77,10 @@ python3 build.py --llvm-position F:/LLVM/ --build-type Debug --enable-tests --th
 ./Build/Binaries/lisc.exe Examples/print.lis && g++ -o a.exe a.o && ./a.exe
 ```
 
-源码构建使用 LLVM 20，并用 `--llvm-position` 指定其安装位置。
+源码构建使用带 ARM、AArch64 和 RISC-V 后端的 LLVM 20，并用 `--llvm-position` 指定其安装位置。
+
+ESP32-C3 可从 [ESP-IDF 闪灯示例](Examples/esp32c3_blink/README.md) 开始。Lis 生成 RV32 目标文件，
+由 ESP-IDF 构建固件。示例启动时验证 `Vec`、`String` 和串口输出，再调用 GPIO 接口并用 FreeRTOS 延时。
 
 ### Linux 快速试用
 

@@ -261,14 +261,9 @@ private:
     /// lowering for the primitives (`__show_*`); the print_* builtins that used
     /// it are gone — printing is stdlib code now.
     llvm::Function *getOrDeclarePrintf();
-    /// MinGW/UCRT defines the standard streams as `__acrt_iob_func(fd)` (a
-    /// function, not a data symbol) — get a FILE* through it there; fall back to
-    /// the `@stdin` / `@stdout` external globals on other libcs.
-    llvm::Function *getOrDeclareAcrtIobFunc();
-    llvm::GlobalVariable *getOrDeclareStdin();
-
     /// Builtin heap: declare `malloc`/`free`/`memcpy`/`strlen` with real
     /// signatures and lower `__alloc`/`__free`/`__memcpy`/`__strlen` to them.
+    llvm::IntegerType *getSizeType() const;
     llvm::Function *getOrDeclareMalloc();
     llvm::Function *getOrDeclareFree();
     llvm::Function *getOrDeclareMemcpy();
@@ -297,11 +292,7 @@ private:
     llvm::Function *getOrDeclareAbort();
 
     /// Builtin panic: `fprintf(stderr, "panicked: %s\n", msg)` then `abort()`.
-    /// Declares libc `fprintf` and resolves the stderr FILE* (MinGW/UCRT has no
-    /// `stderr` data symbol — it is `__acrt_iob_func(2)`, the same mechanism the
-    /// read builtins use for stdin).
     llvm::Function *getOrDeclareFprintf();
-    llvm::Value *getStderrFilePtr();
     /// Emit the panic message + abort. `msgPtr` is an i8* message.
     void emitPanicMessage(llvm::Value *msgPtr);
     /// Lower the builtin `panic(&i8)` call. Never returns (the MIR block is
@@ -330,10 +321,8 @@ private:
     llvm::Function *getOrDeclareFgetc();
     llvm::Function *getOrDeclareFwrite();
     llvm::Function *getOrDeclareFflush();
-    /// FILE* for stdin / stdout (MinGW/UCRT resolves them through
-    /// __acrt_iob_func, other libcs export data symbols).
-    llvm::Value *getStdinFilePtr();
-    llvm::Value *getStdoutFilePtr();
+    /// Resolve stdin (0), stdout (1), or stderr (2) for the target's libc.
+    llvm::Value *getStdFilePtr(unsigned stream);
     /// Flush stdout. Called before every abort, so a panic or a bounds check does
     /// not swallow the output a program already produced.
     void emitFlushStdout();
