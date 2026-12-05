@@ -1153,8 +1153,12 @@ void MIRBuilder::buildAssign(HIRAssign *assign)
         return;
     }
 
-    // Lower the RHS first (important: avoids wrong temp ordering on self-assign)
-    MIROperand rhs = exprToOperand(assign->value.get());
+    // Evaluate the RHS first and keep it owned while evaluating a projected
+    // target. A plain name needs no evaluation, so its store can perform
+    // the move and the write together, including `x = x`.
+    MIRPlace rhs = dynamic_cast<HIRNameRef *>(assign->target.get())
+                       ? buildExpr(assign->value.get())
+                       : evaluateOperand(assign->value.get());
 
     // `v[i] = x` on a USER TYPE is a call to `IndexMut::set(obj, i, x)`, not a
     // store: the container hands out its elements through a method, so there is
@@ -1172,6 +1176,7 @@ void MIRBuilder::buildAssign(HIRAssign *assign)
     // Lower the LHS to a place.
     // The LHS must be a valid l-value: name-ref, member access, or deref.
     MIRPlace lhs = buildExpr(assign->target.get());
+    MIROperand value = placeToOperand(std::move(rhs));
 
     // Drop the OLD value before overwriting a whole non-Copy local that owns
     // one on this path — otherwise the previous owner leaks (its drop glue
@@ -1203,7 +1208,7 @@ void MIRBuilder::buildAssign(HIRAssign *assign)
         emitDrop(lhs);
 
     // emitAssign re-arms ownership on a whole-root-local write.
-    emitAssign(lhs, MIRRValueUse{.operand = std::move(rhs)});
+    emitAssign(lhs, MIRRValueUse{.operand = std::move(value)});
 }
 
 // ── x op= y; ────────────────────────────────────────────────────────────────
@@ -1231,7 +1236,7 @@ void MIRBuilder::buildCompoundAssign(HIRAssign *assign)
                                 .type = assign->value->type,
                             });
 
-            emitIndexMethodCall(idx, idx->setMethodName, idx->setMethodType, placeToOperand(acc), indexOp);
+            emitIndexMethodCall(idx, idx->setMethodName, idx->setMethodType, acc, indexOp);
             return;
         }
     }
@@ -1986,17 +1991,14 @@ MIRPlace MIRBuilder::buildBinaryOp(HIRBinaryOp *bin)
                               || bin->opKind == HIRBinaryOp::OpKind::Gt
                               || bin->opKind == HIRBinaryOp::OpKind::Le
                               || bin->opKind == HIRBinaryOp::OpKind::Ge;
-    auto lowerOperand = [&](HIRExpr *expr) -> MIROperand
-    {
-        // Evaluate normally: a call inside the operand can consume its own
-        // arguments. Only the resulting place is read by the comparison.
-        MIRPlace place = buildExpr(expr);
-        if (isComparison)
-            return MIRCopy{.place = std::move(place)};
-        return placeToOperand(std::move(place));
-    };
-    MIROperand lhs = lowerOperand(bin->left.get());
-    MIROperand rhs = lowerOperand(bin->right.get());
+    MIRPlace left = isComparison ? buildExpr(bin->left.get()) : evaluateOperand(bin->left.get());
+    MIRPlace right = buildExpr(bin->right.get());
+    // A consuming operator receives both values only after both evaluations
+    // succeed. A comparison reads the resulting places.
+    MIROperand lhs = isComparison ? MIROperand{MIRCopy{std::move(left)}}
+                                  : placeToOperand(std::move(left));
+    MIROperand rhs = isComparison ? MIROperand{MIRCopy{std::move(right)}}
+                                  : placeToOperand(std::move(right));
 
     // Operator overloading: sema resolved `a + b` to `a.add(b)` on a struct
     // implementing the operator trait. Lower to a call of the trait method.
@@ -2510,7 +2512,7 @@ MIRPlace MIRBuilder::buildDeref(HIRDeref *d)
 MIRPlace MIRBuilder::emitIndexMethodCall(HIRIndexAccess *ia,
     const std::string &methodName,
     const std::shared_ptr<FunctionType> &methodType,
-    std::optional<MIROperand> value,
+    std::optional<MIRPlace> value,
     std::optional<MIROperand> indexOverride)
 {
     auto selfRefTy = methodType && !methodType->getParams().empty()
@@ -2547,7 +2549,7 @@ MIRPlace MIRBuilder::emitIndexMethodCall(HIRIndexAccess *ia,
     args.push_back(std::move(recv));
     args.push_back(std::move(idx));
     if (value.has_value())
-        args.push_back(std::move(*value));
+        args.push_back(placeToOperand(std::move(*value)));
 
     MIRPlace dest = makeTempPlace(methodType->getReturnType());
     emit(MIRStmtCall{

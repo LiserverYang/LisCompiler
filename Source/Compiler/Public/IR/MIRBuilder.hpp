@@ -301,7 +301,7 @@ private:
     MIRPlace emitIndexMethodCall(HIRIndexAccess *ia,
         const std::string &methodName,
         const std::shared_ptr<FunctionType> &methodType,
-        std::optional<MIROperand> value = std::nullopt,
+        std::optional<MIRPlace> value = std::nullopt,
         std::optional<MIROperand> indexOverride = std::nullopt);
     MIRPlace buildArrayLiteral(HIRArrayLiteral *al);
     MIRPlace buildStructInit(HIRStructInit *si);

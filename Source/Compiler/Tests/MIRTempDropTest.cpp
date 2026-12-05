@@ -160,3 +160,84 @@ fn main() -> i32 {
 )lis",
         0);
 }
+
+TEST_F(RuntimeTest, OperatorAndIndexErrorsDropPendingOwnedOperands)
+{
+    emitOptLevel_ = 0;
+    expectRunProc(R"lis(
+impt vec { IndexMut };
+
+let drops = 0;
+let additions = 0;
+let writes = 0;
+
+struct Tracked { pub value: i32 }
+impl Drop for Tracked {
+    fn drop(self) { drops = drops + 1; }
+}
+impl Add for Tracked {
+    fn add(self, other: Self) -> Tracked {
+        additions = additions + 1;
+        ret Tracked { value: self.value + other.value };
+    }
+}
+
+struct Slot { pub value: i32 }
+impl IndexMut<Tracked> for Slot {
+    fn set(self: &mut Self, i: i32, value: Tracked) {
+        writes = writes + 1;
+        self.value = i + value.value;
+    }
+}
+
+fn check(fail: bool) -> Result<i32, i32> {
+    if fail { ret Result::Err(9); }
+    ret Result::Ok(4);
+}
+
+fn operand(fail: bool) -> Result<Tracked, i32> {
+    let value = check(fail)?;
+    ret Result::Ok(Tracked { value: value });
+}
+
+fn combine(fail: bool) -> Result<Tracked, i32> {
+    let left_value = Tracked { value: 3 };
+    ret Result::Ok(left_value + (operand(fail)?));
+}
+
+fn store(slot: &mut Slot, fail: bool) -> Result<i32, i32> {
+    let item = Tracked { value: 6 };
+    slot[check(fail)?] = item;
+    ret Result::Ok(slot.value);
+}
+
+fn main() -> i32 {
+    match combine(true) {
+        Err(code) => { if code != 9 { ret 1; } },
+        Ok(_) => { ret 2; }
+    }
+    if drops != 1 || additions != 0 { ret 3; }
+    {
+        let result = combine(false).unwrap();
+        if result.value != 7 || drops != 3 || additions != 1 { ret 4; }
+    }
+    if drops != 4 { ret 5; }
+
+    let mut slot = Slot { value: 2 };
+    match store(&mut slot, true) {
+        Err(code) => { if code != 9 { ret 6; } },
+        Ok(_) => { ret 7; }
+    }
+    if drops != 5 || writes != 0 || slot.value != 2 { ret 8; }
+    if store(&mut slot, false).unwrap() != 10 { ret 9; }
+    if drops != 6 || writes != 1 || slot.value != 10 { ret 10; }
+    {
+        let mut item = Tracked { value: 8 };
+        item = item;
+        if item.value != 8 || drops != 6 { ret 11; }
+    }
+    ret drops - 7;
+}
+)lis",
+        0);
+}
