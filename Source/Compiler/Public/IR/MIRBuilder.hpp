@@ -325,7 +325,8 @@ private:
         bool isTemp,
         bool isArg = false);
 
-    MIRPlace makeTempPlace(std::shared_ptr<Type> type);
+    MIRPlace makeTempPlace(std::shared_ptr<Type> type, bool trackDrop = true);
+    void trackOwnedLocal(const MIRPlace &place);
     MIRPlace localPlace(size_t index);
 
     // ── basic-block management ────────────────────────────────────────────────

@@ -60,7 +60,7 @@ size_t MIRBuilder::newLocal(const std::string &name,
     return idx;
 }
 
-MIRPlace MIRBuilder::makeTempPlace(std::shared_ptr<Type> type)
+MIRPlace MIRBuilder::makeTempPlace(std::shared_ptr<Type> type, bool trackDrop)
 {
     std::string name = "_" + std::to_string(++tempCtr_);
     size_t idx = newLocal(name, type, /*isMutable=*/true,
@@ -74,23 +74,21 @@ MIRPlace MIRBuilder::makeTempPlace(std::shared_ptr<Type> type)
         .type = std::move(type),
     };
 
-    // Non-Copy temporaries are owned by the current scope and get dropped at
-    // block end. placeToOperand() marks a temp's root moved when its value is
-    // transferred (so a moved-out temp is skipped by emitDrop), and
-    // buildExprStmt() explicitly drops discarded expression results — the
-    // suppression machinery already exists; this just makes temps visible to it.
+    if (trackDrop)
+        trackOwnedLocal(place);
+    return place;
+}
+
+void MIRBuilder::trackOwnedLocal(const MIRPlace &place)
+{
+    // The current scope drops owned locals and temporaries unless moved out.
     // needsDrop(), not "!Copy": a `&mut T` temp is non-Copy yet owns nothing,
     // so tracking it as an owned local would only queue a no-op drop.
     if (!ownedLocalsStack_.empty() && place.type && place.type->needsDrop())
     {
         ownedLocalsStack_.back().push_back(place);
-        // Temps are moved conditionally just like named locals (`let r =
-        // if c { s } else { t };` hands one of two owned temps over), so
-        // they need the same runtime drop flags.
         registerDropSlots(place);
     }
-
-    return place;
 }
 
 MIRPlace MIRBuilder::localPlace(size_t index)
@@ -1033,29 +1031,22 @@ void MIRBuilder::buildVarDecl(HIRVarDecl *decl)
     size_t idx = newLocal(decl->name, decl->type, decl->isMutable, /*isTemp=*/false);
     varMap_[decl->name] = idx;
 
-    // Non-Copy locals declared in this block are owned by this scope and get
-    // dropped when the block ends.
-    // Registering the place also creates its drop flags, initialised to
-    // 'owns its value' (see registerDropSlots).
-    if (!ownedLocalsStack_.empty() && decl->type && decl->type->needsDrop())
-    {
-        ownedLocalsStack_.back().push_back(localPlace(idx));
-        registerDropSlots(localPlace(idx));
-    }
-
     if (decl->init.has_value())
     {
         // A `let ... else` binding has its own two-path lowering.
         if (decl->elseExpr.has_value())
-        {
             buildLetElse(decl, idx);
-            return;
+        else
+        {
+            MIRPlace dest = localPlace(idx);
+            MIRRValue rhs = MIRRValueUse{.operand = exprToOperand(decl->init->get())};
+            emitAssign(dest, std::move(rhs), /*isDeclaration=*/true);
         }
-
-        MIRPlace dest = localPlace(idx);
-        MIRRValue rhs = MIRRValueUse{.operand = exprToOperand(decl->init->get())};
-        emitAssign(dest, std::move(rhs), /*isDeclaration=*/true);
     }
+
+    // An initializer can return early through '?'. Only the continuation
+    // after writing the binding owns it.
+    trackOwnedLocal(localPlace(idx));
     // No initialiser → zero-init is codegen's responsibility.
 }
 
@@ -1071,8 +1062,9 @@ void MIRBuilder::buildLetElse(HIRVarDecl *decl, size_t localIdx)
     auto i32Ty = context->typeContext->getPrimitive(PrimitiveType::PrimKind::I32);
     auto boolTy = context->typeContext->getPrimitive(PrimitiveType::PrimKind::BOOL);
 
+    auto operand = exprToOperand(decl->init.value().get());
     MIRPlace scrutinee = makeTempPlace(decl->init.value()->type);
-    emitAssign(scrutinee, MIRRValueUse{exprToOperand(decl->init.value().get())});
+    emitAssign(scrutinee, MIRRValueUse{std::move(operand)});
     movedLocals_.insert(scrutinee.index);
     partiallyMovedFields_.erase(scrutinee.index);
 
@@ -1376,16 +1368,17 @@ MIRPlace MIRBuilder::buildMatch(HIRMatch *match)
     }
     else
     {
+        auto operand = exprToOperand(match->scrutinee.get());
         mval = makeTempPlace(match->scrutinee->type);
-        emitAssign(mval, MIRRValueUse{exprToOperand(match->scrutinee.get())});
+        emitAssign(mval, MIRRValueUse{std::move(operand)});
     }
     auto enumTy = std::static_pointer_cast<CustomType>(mval.type);
     const auto &variants = enumTy->getVariants();
 
     // A value match (`let y = match ...`) writes each arm's tail value into a
-    // shared result slot (the no-phi write-then-read pattern); a statement match
-    // has a VOID slot that no arm writes.
-    MIRPlace resultSlot = makeTempPlace(match->type);
+    // shared result slot. An arm can exit early before it writes, so defer
+    // tracking its drop until the join. Statement matches use a void slot.
+    MIRPlace resultSlot = makeTempPlace(match->type, /*trackDrop=*/false);
 
     auto fellThrough = [&]()
     {
@@ -1585,6 +1578,7 @@ MIRPlace MIRBuilder::buildMatch(HIRMatch *match)
     // scope-end drop is skipped (payloads are owned by the bindings or were
     // dropped by the wildcard arm's glue).
     switchTo(doneId);
+    trackOwnedLocal(resultSlot);
     if (!borrowed)
     {
         movedLocals_.insert(mval.index);
@@ -2173,8 +2167,9 @@ MIRPlace MIRBuilder::buildTry(HIRTry *node)
     auto i32Ty = context->typeContext->getPrimitive(PrimitiveType::PrimKind::I32);
     auto boolTy = context->typeContext->getPrimitive(PrimitiveType::PrimKind::BOOL);
 
+    auto operand = exprToOperand(node->expr.get());
     MIRPlace scrutinee = makeTempPlace(node->expr->type);
-    emitAssign(scrutinee, MIRRValueUse{exprToOperand(node->expr.get())});
+    emitAssign(scrutinee, MIRRValueUse{std::move(operand)});
     movedLocals_.insert(scrutinee.index);
     partiallyMovedFields_.erase(scrutinee.index);
 
@@ -2238,17 +2233,11 @@ MIRPlace MIRBuilder::buildTry(HIRTry *node)
                           .elseBlock = errId,
                       });
 
-    // ── Ok: carry the payload on ─────────────────────────────────────────────
-    switchTo(okId);
-    {
-        MIRPlace payload = scrutinee;
-        payload.projections.push_back(Projection{ProjectionKind::Field, okSlot, 0});
-        payload.type = node->type;
-        emitAssign(result, MIRRValueUse{placeToOperand(std::move(payload))});
-    }
-    sealBlock(curBB_, MIRTermGoto{.target = joinId});
-
     // ── Err: return Err(payload) ─────────────────────────────────────────────
+    // Emit this edge while the result slot is still uninitialized. Dropping
+    // partially moved locals here can change the builder's ownership state;
+    // restore the entry state before lowering the continuing Ok edge.
+    OwnershipState entry{movedLocals_, partiallyMovedFields_};
     switchTo(errId);
     {
         MIRPlace payload = scrutinee;
@@ -2272,6 +2261,18 @@ MIRPlace MIRBuilder::buildTry(HIRTry *node)
         dropOwnedLocalsFrom(0);
         sealBlock(curBB_, MIRTermReturn{.value = std::nullopt});
     }
+
+    // ── Ok: carry the payload on ─────────────────────────────────────────────
+    movedLocals_ = std::move(entry.moved);
+    partiallyMovedFields_ = std::move(entry.partial);
+    switchTo(okId);
+    {
+        MIRPlace payload = scrutinee;
+        payload.projections.push_back(Projection{ProjectionKind::Field, okSlot, 0});
+        payload.type = node->type;
+        emitAssign(result, MIRRValueUse{placeToOperand(std::move(payload))});
+    }
+    sealBlock(curBB_, MIRTermGoto{.target = joinId});
 
     switchTo(joinId);
     return result;
