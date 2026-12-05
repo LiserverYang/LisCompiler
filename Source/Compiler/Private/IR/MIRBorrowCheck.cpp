@@ -17,6 +17,7 @@
 #include "Core/Context.hpp"
 #include "IR/BuiltinNames.hpp"
 #include "IR/MIRPrinter.hpp"
+#include "IR/MIRVerifier.hpp"
 #include "Logger/ErrorID.hpp"
 #include "Logger/Logger.hpp"
 
@@ -2282,6 +2283,8 @@ void MIRBorrowCheck::check()
 {
     if (!context || !context->mirProgram)
         return;
+
+    mir::verify(*context->mirProgram, mir::VerificationStage::BeforeBorrowCheck);
 
     FunctionChecker::Functions functions;
     for (const auto &fn : context->mirProgram->functions)

@@ -6,6 +6,7 @@
 #include "Analysiser/SymbolTable.hpp"
 #include "IR/MIRDeepCopy.hpp"
 #include "IR/MIRPrinter.hpp"
+#include "IR/MIRVerifier.hpp"
 
 namespace
 {
@@ -55,6 +56,7 @@ void MIRMonomorphization::run()
     // Drop method, so seed it here for every Drop-implementing instantiation.
     seedDropMethods();
     process();
+    mir::verify(*context->mirProgram, mir::VerificationStage::AfterMonomorphization);
 
     if (context->args->getArg("print_mir").compare("true") == 0)
     {
