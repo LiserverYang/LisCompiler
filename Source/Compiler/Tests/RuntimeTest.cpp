@@ -1151,14 +1151,32 @@ TEST_F(RuntimeTest, DivergingValueArmDoesNotFixMatchType)
         "panicked: no value");
 }
 
-// A function declared to return never must actually diverge; the check lives in
-// MIRBuilder (conservative: the body must contain at least one diverging call).
 TEST_F(RuntimeTest, NeverFunctionMustDiverge)
 {
     expectCompileFail("fn boom() -> never { print(\"side\"); }\nfn main() -> i32 { ret 0; }",
-        "but never diverges");
+        "can reach the end of its body without diverging");
     expectCompileFail("fn boom() -> never { }\nfn main() -> i32 { ret 0; }",
-        "but never diverges");
+        "can reach the end of its body without diverging");
+    expectCompileFail("fn boom(c: bool) -> never { if c { panic(\"stop\"); } }\nfn main() -> i32 { ret 0; }",
+        "can reach the end of its body without diverging");
+}
+
+TEST_F(RuntimeTest, ValueFunctionRejectsReachableFallthrough)
+{
+    expectCompileFail("fn main() -> i32 { }", "function 'main' can reach the end of its body without returning a value");
+    expectCompileFail("fn missing(c: bool) -> i32 { if c { ret 1; } } fn main() -> i32 { ret 0; }",
+        "function 'missing' can reach the end of its body without returning a value");
+    expectCompileFail("fn main() -> i32 { while true { break; } }", "without returning a value");
+    expectCompileFail("fn main() -> i32 { while false { ret 1; } }", "without returning a value");
+}
+
+TEST_F(RuntimeTest, ValueFunctionAcceptsReturningAndDivergingPaths)
+{
+    expectRun("fn choose(c: bool) -> i32 { if c { ret 42; } else { panic(\"stop\"); } }"
+              "fn main() -> i32 { if true { ret choose(true); } }",
+        42);
+    expectRun("fn main() -> i32 { while true { if false { break; } ret 42; } }", 42);
+    ASSERT_TRUE(compile("fn spin() -> i32 { while true { continue; } } fn main() -> i32 { ret 0; }"));
 }
 
 TEST_F(RuntimeTest, BareGenericParameterTypeRejected)

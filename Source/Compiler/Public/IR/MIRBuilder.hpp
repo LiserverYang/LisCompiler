@@ -55,8 +55,8 @@ public:
     {
         context->mirProgram = std::make_unique<MIRProgram>(buildProgram(context->hirProgram.get()));
 
-        // MIR-level diagnostics (a `-> never` function whose body never
-        // diverges) must stop the pipeline HERE: the later stages lower the
+        // MIR-level diagnostics (such as a missing return value) must stop the
+        // pipeline here: the later stages lower the
         // well-formed-but-wrong body without complaint and the compiler would
         // exit 0 on an invalid program. Tests call buildProgram() instead (this
         // gate exits the process, mirroring HIRSemanticAnalyzer::run()).
@@ -317,6 +317,7 @@ private:
      */
     MIROperand placeToOperand(MIRPlace place);
     MIROperand exprToOperand(HIRExpr *expr);
+    MIROperand conditionOperand(HIRExpr *expr);
     MIRPlace evaluateOperand(HIRExpr *expr);
 
     // ── local / temp management ───────────────────────────────────────────────

@@ -11,6 +11,47 @@
 #include <cassert>
 #include <stdexcept>
 
+namespace
+{
+bool isReachable(const MIRBody &body, BasicBlockId target)
+{
+    std::vector<bool> visited(body.blocks.size());
+    std::vector<BasicBlockId> pending{0};
+    while (!pending.empty())
+    {
+        const auto block = pending.back();
+        pending.pop_back();
+        if (block == target)
+            return true;
+        if (visited[block])
+            continue;
+        visited[block] = true;
+
+        const auto &term = body.blocks[block].terminator;
+        if (const auto *jump = std::get_if<MIRTermGoto>(&term))
+            pending.push_back(jump->target);
+        else if (const auto *branch = std::get_if<MIRTermBranch>(&term))
+        {
+            const auto *constant = std::get_if<MIRConst>(&branch->cond);
+            if (constant && constant->kind == MIRConst::Kind::Bool)
+                pending.push_back(std::get<bool>(constant->value) ? branch->thenBlock : branch->elseBlock);
+            else
+            {
+                pending.push_back(branch->thenBlock);
+                pending.push_back(branch->elseBlock);
+            }
+        }
+        else if (const auto *call = std::get_if<MIRTermCall>(&term))
+        {
+            pending.push_back(call->normalDest);
+            if (call->unwindDest)
+                pending.push_back(*call->unwindDest);
+        }
+    }
+    return false;
+}
+} // namespace
+
 std::string mangleName(const MIRFunction &fn)
 {
     // Simple mangling: for methods → "StructName::methodName",
@@ -606,6 +647,13 @@ MIROperand MIRBuilder::exprToOperand(HIRExpr *expr)
     return placeToOperand(std::move(p));
 }
 
+MIROperand MIRBuilder::conditionOperand(HIRExpr *expr)
+{
+    if (const auto *literal = dynamic_cast<HIRLiteral *>(expr); literal && literal->kind == HIRLiteral::Kind::Bool)
+        return MIRConst{.kind = MIRConst::Kind::Bool, .value = std::get<bool>(literal->value), .type = literal->type};
+    return exprToOperand(expr);
+}
+
 MIRPlace MIRBuilder::evaluateOperand(HIRExpr *expr)
 {
     MIRPlace place = buildExpr(expr);
@@ -661,7 +709,8 @@ void MIRBuilder::logAtItem(const SourcePosition &pos, size_t length, const std::
 {
     Logger::LogInfo info{};
     info.codePath = currentItemFilePath_.empty() ? context->filePath : currentItemFilePath_;
-    info.code = &context->fileValue;
+    const auto source = context->fileContents.find(info.codePath);
+    info.code = source == context->fileContents.end() ? &context->fileValue : &source->second;
     info.col = pos.col;
     info.line = pos.line;
     info.length = length;
@@ -859,43 +908,22 @@ MIRFunction MIRBuilder::buildFunction(HIRFunction *fn)
     // ── lower body ───────────────────────────────────────────────────────────
     buildBlock(fn->body.get());
 
-    // ── a `never` function must contain a diverging point ────────────────────
-    // The declared return type is uninhabited, i.e. the function promises not to
-    // return. The check is deliberately CONSERVATIVE: the built MIR must contain
-    // at least one diverging terminator (a call whose result type is `never` —
-    // today `panic` — seals its block with MIRTermDiverge). Proving "every path
-    // diverges" needs a full dataflow analysis and would false-positive on
-    // `while true { panic("..."); }`, whose exit edge exists statically; so the
-    // compiler catches the common mistake (a body that just falls off its end),
-    // and per-path correctness stays the language's documented UB rule.
-    if (isNeverType(freshBody.returnType))
-    {
-        bool diverges = false;
-        for (const auto &bb : freshBody.blocks)
-            if (std::holds_alternative<MIRTermDiverge>(bb.terminator))
-            {
-                diverges = true;
-                break;
-            }
-        if (!diverges)
-            logAtItem(fn->position, fn->length, "function '" + fn->name + "' is declared to return 'never' but never diverges; call panic(...) (directly or through another 'never' function) on every path.");
-    }
-
-    // ── ensure the last block has a terminator ────────────────────────────────
-    // If control falls off the end of a void function, add an implicit return.
-    // On the fall-through edge, drop the function-scope owned frame (params)
-    // before sealing — the body's own block already dropped its locals when it
-    // fell through (buildBlock), but frame 0 belongs to this function only.
-    MIRBasicBlock &last = body_->blocks[curBB_];
+    const MIRBasicBlock &last = currentBlock();
     if (std::holds_alternative<MIRTermUnreachable>(last.terminator))
     {
-        // Skip the drop when the body ended with an explicit `ret`: buildBlock
-        // switched curBB_ to its "dead" router block, and buildReturn already
-        // dropped frame 0 on the live path. Re-dropping here would only add
-        // unreachable duplicate drops.
-        if (last.label != "dead")
-            dropOwnedLocalsFrom(0);
-        sealBlock(curBB_, MIRTermReturn{.value = std::nullopt});
+        const auto *primitive = dynamic_cast<const PrimitiveType *>(freshBody.returnType.get());
+        if (primitive && primitive->getPrimKind() == PrimitiveType::PrimKind::VOID)
+        {
+            // The body cleaned up its locals. The remaining frame owns the parameters.
+            if (last.label != "dead")
+                dropOwnedLocalsFrom(0);
+            sealBlock(curBB_, MIRTermReturn{.value = std::nullopt});
+        }
+        else if (isReachable(freshBody, curBB_))
+        {
+            const char *reason = isNeverType(freshBody.returnType) ? " without diverging." : " without returning a value.";
+            logAtItem(fn->position, fn->length, "function '" + displayName(fn->name) + "' can reach the end of its body" + reason);
+        }
     }
 
     MIRFunction out;
@@ -1259,7 +1287,9 @@ void MIRBuilder::buildCompoundAssign(HIRAssign *assign)
 void MIRBuilder::buildIf(HIRIf *ifStmt)
 {
     // 1. Evaluate condition into a temp.
-    MIROperand cond = exprToOperand(ifStmt->cond.get());
+    MIROperand cond = conditionOperand(ifStmt->cond.get());
+    if (std::holds_alternative<MIRTermDiverge>(currentBlock().terminator))
+        return;
 
     // 2. Allocate successor blocks. The else block is ALWAYS created (even
     //    without an else) so the implicit-else edge can hold path-specific
@@ -1678,12 +1708,9 @@ void MIRBuilder::buildLoop(HIRLoop *loop)
     // header branch is always driven by loop->cond.
     if (loop->cond.has_value())
     {
-        MIROperand cond = exprToOperand(loop->cond->get());
-        sealBlock(curBB_, MIRTermBranch{
-                              .cond = std::move(cond),
-                              .thenBlock = bodyId,
-                              .elseBlock = exitId,
-                          });
+        MIROperand cond = conditionOperand(loop->cond->get());
+        if (!std::holds_alternative<MIRTermDiverge>(currentBlock().terminator))
+            sealBlock(curBB_, MIRTermBranch{.cond = std::move(cond), .thenBlock = bodyId, .elseBlock = exitId});
     }
     else
     {
@@ -1734,10 +1761,16 @@ void MIRBuilder::buildReturn(HIRReturn *ret)
         // value there would store a never operand into the (differently typed)
         // return slot and reach codegen as an ill-typed store.
         if (isNeverType((*ret->value)->type))
+        {
             (void)buildExpr(ret->value->get());
+            sealBlock(curBB_, MIRTermDiverge{});
+            return;
+        }
         else
         {
             MIROperand val = exprToOperand(ret->value->get());
+            if (std::holds_alternative<MIRTermDiverge>(currentBlock().terminator))
+                return;
             MIRPlace ret0{.base = PlaceBase::Local, .index = 0, .name = "_0", .projections = {}, .type = body_->returnType};
             emitAssign(ret0, MIRRValueUse{.operand = std::move(val)});
         }
@@ -2080,7 +2113,9 @@ MIRPlace MIRBuilder::buildLogicalOp(HIRBinaryOp *bin)
     const bool isAnd = bin->opKind == HIRBinaryOp::OpKind::And;
     MIRPlace dest = makeTempPlace(bin->type);
 
-    MIROperand lhs = exprToOperand(bin->left.get());
+    MIROperand lhs = conditionOperand(bin->left.get());
+    if (std::holds_alternative<MIRTermDiverge>(currentBlock().terminator))
+        return dest;
 
     BasicBlockId rhsId = newBlock(isAnd ? "and_rhs" : "or_rhs");
     BasicBlockId shortId = newBlock(isAnd ? "and_short" : "or_short");
