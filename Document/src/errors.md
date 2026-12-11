@@ -1,14 +1,14 @@
-# 错误信息
+# 诊断索引
 
 <!-- grammar_name: errors, search_name: 错误,错误码,诊断 -->
 
-编译器诊断带错误码（`error[EXXXX]`）与源码位置。错误码分段：
+本附录列出参考编译器 `lisc` 的诊断族。诊断通常带有源码位置及形如 `error[E3002]` 的编号。具体措辞和编号属于参考实现。
 
 | 段 | 范围 | 阶段 |
 |---|---|---|
 | E1xxx | 1001–1004 | 词法 |
 | E2xxx | 2001–2018 | 语法 |
-| E3xxx | 3001–3018 | 语义（HIR） |
+| E3xxx | 3001–3024 | 名称、类型、所有权与目标接口 |
 | E4xxx | 4001–4007 | 借用检查 |
 | E5xxx | 5001–5005 | 枚举 / match |
 | E6xxx | 6001–6003 | 错误传播（`?` / Result） |
@@ -44,10 +44,7 @@
 | 2017 | Multiple-defined trait |
 | 2018 | nesting is too deep (limit N); simplify the expression, or raise the limit with --max-depth |
 
-> 2010 已废弃：原为「Undefined type」预留，解析器从未发出过（未知类型名不是语法错误）。
-
-解析器有错误恢复：一次编译报告多个语法错误（`synchronize()` 跳到安全重启点），
-最终以非零退出码结束。
+E2010 保留。参考实现可在一次编译中报告多处语法错误。
 
 ## E3xxx 语义
 
@@ -66,10 +63,14 @@
 | 3016 | cannot move out of 'P': the type implements Drop, so its fields are released together by its own destructor（非 Copy 字段不可移出实现 `Drop` 的类型；Copy 字段与整值移动不受限） |
 | 3017 | cannot move out of 'r.s': it is behind the reference '&mut P', so the value is only borrowed here and the referent still owns it（非 Copy 字段不可穿过引用移出；Copy 字段读取、引用本身的移动不受限） |
 | 3018 | recursive type 'A' has infinite size: it contains itself by value / a field names the type itself by value（自引用的结构体/枚举/泛型；穿过指针或引用不受限） |
+| 3019 | C 接口或文件模块缺少 FFI 能力 |
+| 3020 | 类型、变参实参或重复声明的签名不符合 C 接口 |
+| 3021 | C 布局属性或字段类型无效 |
+| 3022 | 导出声明或导出符号无效 |
+| 3023 | volatile 属性、设备映射或取引用操作无效 |
+| 3024 | 寄存器块被当作值使用 |
 
-> 3006–3010 已废弃（Arg mismatch / Generic / Trait / Return type / Cast 各自预留过一号，
-> 但从未发出过）：实参/泛型/trait/返回/cast 类错误一律用 3001/3002 加具体消息，
-> 这是分析器唯一的约定。E2016 用于字面量溢出（语义层）。
+E3006–E3010 保留。E2016 也报告数字字面量的定型与范围错误。
 
 ## E4xxx 借用检查
 

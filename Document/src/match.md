@@ -2,97 +2,45 @@
 
 <!-- grammar_name: match, search_name: 枚举,模式匹配,match,变体 -->
 
-## 枚举布局
-
-枚举是带标签的联合。编译器把枚举实现为带合成字段的 fat tagged union：
-
-```text
-enum Option<T> { Some(T), None }
-→
-struct Option$T {
-    __tag: i32,          // 判别值 = 变体下标(0, 1, ...)
-    some_0: T,           // 每个变体一个载荷槽(并列,浪费空间但机制统一)
-    // None 无载荷,无槽
-}
-```
-
-构造变体时写 `__tag` 与该变体槽；drop glue 按 `__tag` **只释放激活变体**的非 Copy 载荷。
+一个枚举值包含一个当前变体及该变体的载荷。变体标签和载荷的内部布局由实现选择，不能作为 C 布局使用。
 
 ## 变体构造
 
-<grammar>
-variant_expression = identifier "::" variant_name ["(" argument_list ")"]
-</grammar>
+`Enum::Variant(a, b)` 构造带载荷的变体。`Enum::Variant` 构造无载荷变体。载荷的数量及类型须符合变体声明。泛型实参可由载荷推断；无载荷变体需要已经确定的类型信息，例如 `fn none() -> Option<i32> { ret Option::None; }`。脱离此类上下文的 `let x = Option::None;` 无法确定实参。
 
-```lis
-let o = Option::Some(5);
-let n = Option::None;          // 单元变体
-let c = color::green;
+## match
+
+```ebnf
+match_form = "match" expression "{" arm { [ "," ] arm } [ "," ] "}"
+arm = pattern "=>" ( expression | block )
+pattern = "_" | identifier [ "(" binding_list ")" ]
+binding_list = binding { "," binding }
+binding = identifier | "_"
 ```
 
-- 与静态调用语法相同，按类型名是否为枚举区分（编译单元内共享已知枚举集合）。
-- 载荷实参数量、类型必须与变体声明匹配（E5001/E5002）。
-- 泛型枚举的类型实参从载荷推断；无载荷实参（`Option::None`）时依赖
-  **期望类型推断**（如返回类型）；无上下文时推断失败。
+判别对象必须是枚举值、共享枚举引用或可变枚举引用。判别对象求值一次。匹配须覆盖每个变体，可用最后一个 `_` 臂覆盖余下变体。载荷模式的绑定数须与变体声明一致。绑定的作用域限于对应臂。
 
-## match 规则
+值形式的全部臂使用表达式。结果须具有兼容类型，发散臂不提供结果。语句形式的全部臂使用块。相邻匹配臂可以用逗号分隔。
 
-<grammar>
-match_expression = "match" expression "{" match_arm* "}"
-match_arm = pattern "=>" (expression | block) [","]
-pattern = "_" | variant_name | variant_name "(" binding_list ")"
-</grammar>
+## 载荷的取得
+
+| 判别对象 | 载荷绑定 |
+|---|---|
+| `E` | 按值。Copy 载荷被复制，其他载荷移入臂内绑定。 |
+| `&E` | 共享借用 `&T`。 |
+| `&mut E` | 独占借用 `&mut T`。 |
+
+在按值匹配中，被忽略的仍拥有载荷按[析构规则](./ownership.md)清理。在按引用匹配中，载荷保留在原枚举中。对载荷的借用遵守[引用有效性](./borrow.md)。
 
 ```lis
-let got = match o {
-    Some(v) => v + 1,      // 值臂:表达式
-    None => 0,
-};
+impt option { Option };
 
-match c {                  // 语句形态:块臂
-    red => { ret 0; },
-    _ => { ret 1; },
+fn main() -> i32 {
+    let mut number = Option::Some(41);
+    match &mut number {
+        Some(value) => { *value += 1; },
+        None => {},
+    }
+    ret match number { Some(value) => value - 42, None => 1 };
 }
 ```
-
-约束（编译期）：
-
-1. **判别对象必须是枚举或枚举引用**（E5003）。按值匹配消费枚举，按引用匹配借用载荷。
-2. **穷尽性**：所有变体必须覆盖，或有一个 `_` 通配臂（E5004）。
-3. **`_` 通配臂必须最后**；`_` 不能绑定值（E5005 系）。
-4. 模式绑定数量必须与变体载荷一致（E5005）。
-5. 值臂（`=> 表达式`）类型必须一致（`let y = match ...` 的结果类型）；
-   **块臂与值臂不可混用**（E 系）。
-6. 绑定名只在 match 臂内作用域可见。
-
-## 载荷绑定与所有权
-
-- Copy 载荷：从判别对象投影拷贝到绑定。
-- 非 Copy 载荷：**移动**出判别对象，绑定为臂内 owned 帧的局部变量，
-  臂体结束（或 ret 路径）恰好 drop 一次——无 double-free。
-- 通配臂处理非 Copy 枚举：整体按 tag-aware glue 释放判别对象。
-
-```lis
-let o = Option::Some(Inner::new());
-let x = match o { Some(v) => v.v, None => 0 };   // Inner 恰 drop 一次
-```
-
-## 借用载荷
-
-匹配 `&E` 时，每个载荷绑定得到 `&T`。匹配 `&mut E` 时，绑定得到 `&mut T`。
-载荷仍由枚举持有。最后一次使用载荷借用之后，可以按值匹配原枚举。
-
-```lis
-let mut o = Option::Some(String::from_lit("Lis"));
-let size = match &o { Some(s) => s.len(), None => 0 };
-match &mut o {
-    Some(s) => { s.push_char('!'); },
-    None => {},
-}
-```
-
-## 当前限制
-
-- 模式无嵌套、无 or 模式、无字面量模式。
-- `let x = Option::None;`（无期望类型上下文）推断失败（E）。
-- 见[已知限制](./limitations.md)与路线图。

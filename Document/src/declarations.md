@@ -1,178 +1,104 @@
-# 声明
+# 声明、模块与名称
 
 <!-- grammar_name: declarations, search_name: 声明,struct,enum,trait,impl,fn,import,模块 -->
 
-程序由全局声明组成：`impt`、`struct`、`enum`、`trait`、`impl`、`fn`、全局 `let`。
-类型名（struct/enum/trait）在**同一模块内**唯一，重复定义是编译错误（E2003/E2017）。
+模块是由同一个源文件定义的顶层声明集合。顶层项包括导入、结构体、枚举、trait、实现、函数、全局变量及 [C 接口声明](./ffi.md)。局部绑定的规则见[语句](./statements.md)。
 
 ## 模块与导入 impt
 
-每个源文件是一个模块。模块隔离命名空间：模块 A 的顶层名字对模块 B 不可见，
-除非 B 显式导入。标准库**不再自动预加载** —— 用到的每个标准库模块都要显式
-`impt`（`math`、`option`、`iterator`、`string`、`chars`、`drop`）。
-
-<grammar>
-import_statement = "impt" module_path ["as" identifier | "{" identifier_list "}"] ";"
+```ebnf
+import_statement = "impt" module_path [ "as" identifier | "{" identifier_list "}" ] ";"
 module_path = identifier { "." identifier }
-</grammar>
-
-```lis
-impt math;                  // 全导入:math::max(...) 可用(裸名 max 不可见)
-impt math as m;             // 别名:m::max(...)
-impt math { max, min };     // 选择性导入:max(...) / min(...) 裸名可用
+identifier_list = identifier { "," identifier }
+qualified_name = identifier { "::" identifier }
 ```
 
-- 模块路径是点分路径（`impt lib.nums;` 绑定最后一段 `nums`），文件查找按搜索路径
-  依次尝试 `<dir>/lib/nums.lis`。搜索路径顺序：**标准库目录优先** → `-I` 目录 →
-  主文件目录（用户文件不能遮蔽同名标准库模块）。
-- 全导入/别名导入不提升裸名 —— 成员只能经 `alias::member` 访问。
-- 选择性导入把列出的名字提升为**当前模块的裸名**；与当前模块已有定义同名时报错
-  （模块自己的定义优先于静默覆盖 —— 冲突是显式错误）。
-- 可提升的成员包括**模块级 `let`**（常量）：`impt code { OP_ADD };` 之后 `OP_ADD` 裸名可用，
-  也可以照常写 `code::OP_ADD`（修复：此前全局变量只被登记在 pass 2，选择性导入
-  的检查跑在前面，于是恒报「module 'code' has no member 'OP_ADD'」）。
-  被提升的**值**名只进符号表；只有**类型**名（struct/enum/trait）会进解析器的类型集合,
-  因此 `if x == K { ... }` 里的 `{` 仍然是语句块，而不是结构体字面量。
-- 循环导入（a 导入 b、b 导入 a）是编译错误；找不到模块文件报「cannot find module」。
-- 模块内声明互相可见（无须导入）；内置函数（`print_*`/`read_*`/`__alloc` 等）与
-  libc 保留名在所有模块裸名可用，且用户 `fn` 同名仍被拒绝。
-- 导入模块的内部符号名带模块前缀（如 `math$max`），仅影响诊断与 codegen，
-  源码中不可见。
+| 导入形式 | 可使用的名称 |
+|---|---|
+| `impt lib.nums;` | `nums::member` |
+| `impt lib.nums as n;` | `n::member` |
+| `impt lib.nums { add, K };` | `add` 与 `K`，以及 `nums::add` 与 `nums::K` |
+
+模块的名称空间彼此隔离。选择性导入可引入函数、类型、trait 和全局值。目标成员必须存在，引入的裸名不得与本模块的名称冲突。导入图中的循环是编译错误。标准库模块也通过 `impt` 引入。
+
+参考实现把点分模块路径映射为目录和 `.lis` 文件，依次查找标准库目录、`-I` 目录及主文件所在目录。同一编译单元中，先注册模块声明再解析对它们的引用。
 
 ## 结构体 struct
 
-<grammar>
-struct_declaration = "struct" identifier ["<" generic_params ">"] "{" struct_member_list "}"
-struct_member = ["pub"] identifier ":" type ","
-</grammar>
-
-```lis
-struct Vec2<T>
-{
-    pub x: i32,
-    y: i32        // 私有字段:仅本类型自己的方法内可访问（静态方法也算）
-}
+```ebnf
+struct_declaration = "struct" identifier [ generic_parameters ] "{" [ field_list ] "}"
+field_list = field { "," field } [ "," ]
+field = [ "pub" ] identifier ":" type
 ```
 
-- 字段逗号分隔，允许尾逗号。
-- **`pub` 只能用于结构体字段**；函数/方法/变体无可见性修饰。
-- 字段可见性由编译器**强制**：私有字段在本类型的方法之外既不能读、也不能用于构造
-  （E3015）。这样类型才能守住自己的不变量（例如 `String` 的 `data`/`len`/`cap`）。
-- 泛型结构体见[泛型](./generics.md)。
+结构体的字段名在类型内必须唯一。字段默认只允许在定义该类型的方法中读取、写入或初始化。`pub` 将字段公开给其他上下文。可见性限制也适用于其他模块。构造规则见[表达式](./expression.md)。结构体不得直接或间接按值包含自身。
 
 ## 枚举 enum
 
-<grammar>
-enum_declaration = "enum" identifier ["<" generic_params ">"] "{" enum_variant_list "}"
-enum_variant = identifier ["(" type_list ")"]
-</grammar>
-
-```lis
-enum Option<T>
-{
-    Some(T),
-    None        // 单元变体
-}
+```ebnf
+enum_declaration = "enum" identifier [ generic_parameters ] "{" variant_list "}"
+variant_list = variant { "," variant } [ "," ]
+variant = identifier [ "(" type_list ")" ]
 ```
 
-变体逗号分隔，允许尾逗号。载荷是类型列表。见[枚举与模式匹配](./match.md)。
+枚举变体名在枚举中必须唯一。变体可声明位置载荷。构造与解包规则见[枚举与模式匹配](./match.md)。
 
-## trait
+## trait 与 impl
 
-<grammar>
-trait_declaration = "trait" identifier ["<" generic_params ">"] "{" trait_method_list "}"
+```ebnf
+trait_declaration = "trait" identifier [ generic_parameters ] "{" { trait_method } "}"
 trait_method = "fn" method_signature ";"
-</grammar>
-
-```lis
-trait Add
-{
-    fn add(self, other: Self) -> Self;
-}
-
-trait Numeric {}       // 空 marker trait(原语自动实现,结构体不能实现)
+implementation = "impl" [ generic_parameters ] type [ "for" type ] "{" { method_definition } "}"
+method_definition = "fn" method_signature block
 ```
 
-- trait 方法是签名（以 `;` 结尾），无函数体。
-- `Self` 类型在签名中表示实现类型。
+`impl Type` 定义固有方法。`impl Trait for Type` 为类型实现 trait。实现须提供 trait 要求的方法，参数和结果须与替换 `Self` 后的签名一致。同一个类型和 trait 的重复实现是编译错误。泛型约束见[泛型](./generics.md)。
 
-## impl
+## 函数与方法
 
-<grammar>
-impl_declaration = "impl" ["<" generic_params ">"] (type ["<" type_list ">"]) ["for" trait ["<" type_list ">"]]
-                   "{" method_list "}"
-</grammar>
-
-```lis
-impl Vec2
-{
-    fn new(x: i32, y: i32) -> Vec2 { ret Vec2 { x: x, y: y }; }
-}
-
-impl Add for Vec2
-{
-    fn add(self, other: Self) -> Vec2 { /* ... */ }
-}
-
-impl Drop for String
-{
-    fn drop(self) { __free(self.data); }
-}
-```
-
-- 固有 impl（`impl Type`）与方法 impl（`impl Trait for Type`）。
-- 方法一致性检查：trait 方法的参数/返回类型必须与 impl 中的签名匹配
-  （`Self` 替换为被实现的结构体）。
-- 结构体重复实现同一 trait 是错误。
-
-## 函数 fn
-
-### 自由函数
-
-<grammar>
-function_declaration = "fn" identifier ["<" generic_params ">"] "(" parameter_list ")" ["->" type] block
+```ebnf
+function_declaration = "fn" identifier [ generic_parameters ] "(" [ parameter_list ] ")" [ "->" type ] block
+parameter_list = parameter { "," parameter }
 parameter = identifier ":" type
-</grammar>
-
-```lis
-fn max<T: Numeric>(u: T, v: T) -> T
-{
-    if u > v { ret u; }
-    ret v;
-}
+method_signature = identifier [ generic_parameters ] "(" [ receiver [ "," parameter_list ] | parameter_list ] ")"
+                   [ "->" type ]
+receiver = "self" [ ":" type ]
 ```
 
-- 省略 `-> type` 表示返回 `void`。
-- 函数体必须是块。**默认参数值**（`a: i32 = 5`）**不支持**（规范决定，解析即报错）。
-
-### 方法
-
-<grammar>
-method_declaration = "fn" identifier ["<" generic_params ">"] "(" [self_receiver ["," parameter_list]] ")" ["->" type] (block | ";")
-self_receiver = "self" | "self" ":" ("&" ["mut"] type) | "self" ":" type
-</grammar>
+省略结果类型表示 `void`。形参须声明类型。函数以块作为函数体。首个参数为 `self` 的方法通过接收者调用。`self` 或 `self: T` 按值接收，`self: &T` 共享借用，`self: &mut T` 独占借用。无接收者的方法通过 `Type::method` 调用。
 
 ```lis
-impl Counter
-{
-    fn next(self: &mut Self) -> i32 { /* 独占可变接收者 */ }
-    fn get(self: &Self) -> i32 { /* 共享接收者 */ }
-    fn into_value(self) -> i32 { /* 按值接收者:消费 self */ }
-    fn new() -> Counter { /* 静态方法(无 self) */ }
+struct Counter { count: i32 }
+
+impl Counter {
+    fn starting_at(n: i32) -> Counter { ret Counter { count: n }; }
+    fn next(self: &mut Self) -> i32 {
+        self.count += 1;
+        ret self.count;
+    }
+}
+
+fn main() -> i32 {
+    let mut counter = Counter::starting_at(41);
+    ret counter.next() - 42;
 }
 ```
-
-- 接收者四形态：`self`（按值）、`self: T`（按值，显式类型）、`self: &T`、`self: &mut T`。
-- `mut self` 不支持。
-- `&mut self` 要求调用方持有可变位置；`&self` 可被 `&mut` 位置满足（方向性宽化）。
-- trait 签名中的方法以 `;` 结尾。
 
 ## 全局变量
 
-<grammar>
-global_let = "let" ["move"] identifier [":" type] "=" literal ";"
-</grammar>
+普通全局变量写为 `let name [: type] = literal;`，具有模块级存储并且可变。初始化器须为字面量，包括语法允许的带负号数字。全局存储的清理规则见[所有权](./ownership.md)。[设备映射声明](./mmio.md)具有显式类型及独立的初始化规则。
 
-- **初始化器必须是字面量**（防静默清零）：`let g = [1, 2]`（非字面量）是错误。
-- 全局变量隐式可变（无 `mut` 语法）。
-- 全局 `let move` 的 `move` 标志当前**无效果**（所有非 Copy 值本就移动；`move` 的设计语义见[已知限制](./limitations.md)）。
+## 程序入口
+
+生成宿主可执行程序时，入口模块通常提供 `fn main()` 或 `fn main() -> i32`。参考实现将 `void` 入口正常结束映射为退出状态 0。返回 `i32` 的入口向宿主环境提供该状态。库模块和由外部启动代码链接的模块可以只定义其所需的入口函数。
+
+## 属性
+
+| 属性 | 适用对象 |
+|---|---|
+| `#[i_know = "说明"]` | 包含显式窄化转换的语句。见[运算符](./operators.md)。 |
+| `#[link_name = "symbol"]` | C 导入或导出函数。 |
+| `#[link(name = "library")]` | 所在源文件的外部链接依赖。 |
+| `#[repr(C)]`、`#[repr(C, packed)]` | 声明 C 兼容布局的结构体。 |
+| `#[volatile]` | 具有 C 布局的设备寄存器块类型。 |
+| `#[volatile(address)]`、`#[volatile(sym = "symbol")]` | 声明设备位置的模块级变量。 |

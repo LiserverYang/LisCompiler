@@ -2,54 +2,16 @@
 
 这个项目实现了 lis 语言的编译器以及运行时标准库；广义地说，实现了 lis 语言。
 
-## lis 语言
+## Lis 语言
 
-lis 语言融合了 Rust 的所有权与生命周期模型，以及 C++ 风格的底层表达能力。
-编译器会检查移动、借用和未初始化读取。返回引用的溯源、标准库的裸指针操作以及 C 交互
-仍有各自的安全边界，见[已知限制](Document/src/limitations.md)和 [FFI 契约](Document/src/ffi.md)。
+Lis 采用 Rust 风格的所有权与借用模型，并提供 C 互操作和内存映射设备访问。编译器支持多模块程序、泛型与 trait、枚举模式匹配，以及标准库的集合和 I/O。
 
-有关 lis 语言的具体例子，可以参考 `Examples` 目录下的所有 `.lis` 文件，这些示例都有
-比较详尽的注释。完整、权威的语言参考在 `Document/`（mdBook，`mdbook build` 构建，
-涵盖词法/类型/声明/语句/表达式/所有权/借用/泛型/match/运算符/内置/标准库/FFI/错误码/
-已知限制/优化分工）。
+- [Lis 语言规范](Document/src/introduce.md)定义源程序规则、可观察行为及目标接口。[目录](Document/src/SUMMARY.md)
+- [标准库参考](Document/src/stdlib.md)列出模块、签名、返回值及错误条件。
+- [实现范围](Document/src/limitations.md)记录参考编译器的目标与边界。
+- [多文件示例](Examples/word_count/main.lis)演示导入、字节串和哈希表。
 
-我相信如果你有 c++ / rust 语言的基础，入门这个小编程语言是绰绰有余的，试试它吧！
-
-## 项目现在的位置
-
-语言已具备写真实多文件程序的能力：
-
-| 能力 | 状态 |
-|------|------|
-| 类型系统 | struct、enum（fat tagged union + `match`）、泛型（单态化）、trait 与约束、引用 `&T`/`&mut T`、裸指针 `*T`/`*mut T`、函数指针、数组 `[T; N]`、String 堆字符串、**Vec<T> 堆数组（元素可为任意类型）** |
-| 安全模型 | move 语义、borrow checker（NLL + 字段级精度）、悬垂引用检测（E4007）、**返回引用的借用溯源（`at_ref`/`at_mut`/`to_cstr`/`get_ref` 的借用绑定到接收者）**、drop glue（RAII，tag-aware）、数组越界运行时检查（abort）、**定值分析（未初始化读取是编译错误）**、**字段可见性 `pub` 强制（E3015）**、**`&mut T` 非 Copy + 隐式重借用** |
-| 堆 | **裸指针类型 `*T`/`*mut T`**；堆原语与裸指针操作**只在标准库内可用**（E3013/E3014），`String.data` 是 `*mut i8`，用户代码只能走带检查的 stdlib API（String / Vec / Map / Set / HashMap） |
-| 运算符 | 12 个运算符 trait 重载，泛型算子（`fn sum<T: Add>` 对 struct 与原语分流），**后缀 `?` 错误传播** |
-| 错误处理 | `Result<T, E>` + `?`：`unwrap`/`expect`/`unwrap_or`/`is_ok`/`is_err`；`panic` + `never` |
-| 标准库 | **15 个模块**（drop/chars/option/result/iterator/hash/set/fmt/io/map/hashmap/math/string/vec/ffi），**显式 `impt` 导入**；`print`/`println`/`read_*` 是 `io` 模块里的普通函数（`Display` 在 `fmt`）；**红黑树 Map/Set（有序，带序统计）与链式 HashMap/HashSet**；`Vec<T>` 带 `Index`/`IndexMut` trait，非 Copy 元素由 `at_ref`/`at_mut`/移动式 API 处理、容器逐元素析构 |
-| **FFI（调用 C 与反向导出）** | `extern "C"` 调 C（`#[link_name]`、变参）、`#[repr(C)]` 布局见证、结构体**按值**过边界（Win64 / SysV ABI 适配）、`export fn` 反向导出、回调（`fn(A) -> R` 类型）、`into_raw`/`from_raw` + `lis_alloc`/`lis_free`、`#[link(name = "m")]`、`--shared` 出动态库。默认关闭，用户代码要 `--allow-ffi`（见 `Document/src/ffi.md`） |
-| **模块系统** | `impt lib.nums;` / `impt math as m;` / `impt math { max };`，模块隔离命名空间、循环导入检测、搜索路径（lstdlib 优先 → `-I` → 主文件目录） |
-| 内置 | `panic`/`assert`、字节流原语 `__read_byte`/`__write`/`__flush`、堆（`__alloc` 系）、`to_string_*`、`str_len`/`str_cmp`；`#[i_know]` 属性放行窄化 cast。**打印与读取不在这里——它们是标准库 `io` 模块** |
-| 诊断 | GCC 风格带源码上下文的错误（E1xxx 词法 ~ E6xxx 错误传播），解析错误可恢复；编译器内部错误（ICE）带调用栈与 issue 链接 |
-| **目标 / 裸机** | `--target <triple>` / `--cpu` / `--features`：能为别的目标产出目标文件（实测 `thumbv7m-none-eabi` 是 `elf32-littlearm` + Thumb 指令，`aarch64-unknown-linux-gnu` 是 ELF64）；`#[volatile]` 标寄存器块类型、`#[volatile(<地址>)]` / `#[volatile(sym = ...)]` 标它的存储位置，寄存器读写因此是语言的一部分（`-o 2` 下存储不被优化掉、寄存器不占存储、借用规则照常）。见 `Document/src/mmio.md` |
-| 优化 | **不与 LLVM 重叠**：只把语言知道、LLVM 推不出来的事实写成 IR 事实（非入口函数 `internal` linkage、`&mut` 形参 `noalias`），其余交给 LLVM 的 O2 全管线（`-o 0..3`）。见 `Document/src/optimization.md` |
-| 测试 | **超过 1400 个 gtest**（运行时用例进程内 MCJIT 执行 + 按物理核分片）；**16 个 Examples** 输出为回归基线（borrow 55/iterator 23/match 8/method_ref 10/operator 41/result 42/…） |
-
-**已完成**：panic/`never` → `Result<T, E>` + 后缀 `?` 错误传播 + 编译期定值分析 →
-**堆安全化**（裸指针类型、堆原语/裸指针操作仅限标准库、`&mut T` 独占语义、字段可见性强制）→
-**`Vec<T>` 堆集合**（`Index`/`IndexMut` trait、`__sizeof`、带类型的 `__alloc<T>`）→ **非 Copy 元素**
-（`__drop` 逐元素析构、`at_ref`/`at_mut`、条件实现 `impl<T: Copy>`）→ **容器全家桶**（红黑树
-`Map`/`Set` + 链式 `HashMap`/`HashSet`，带序统计）→ **FFI 三个阶段**（调 C → 数据/所有权边界 →
-回调与 `export fn`，含按值聚合体的平台 ABI）→ **借用溯源与优化事实**（`at_ref`/`to_cstr`/`get_ref`
-的返回借用绑定到接收者；非入口函数 `internal` linkage、`&mut` 形参 `noalias`）。
-
-**下一步**（详见 `Document/src/limitations.md` 的路线图）：`Vec::with_capacity`/`reserve`、数组的
-非 Copy 元素、`Neg`/`Not` 一元运算符重载、复合赋值用于重载类型、
-String 的格式化/拼接。**明确不做**：与 LLVM 重叠的各类优化 pass（见 `Document/src/optimization.md`）。
-
-多文件示例 [word_count](Examples/word_count/main.lis) 从标准输入读取词语，用 `HashMap<String, i32>`
-计数，并用 `match &mut` 更新查找结果。每行输出词语和计数，顺序由哈希表决定。
-字符串字面量使用 `CStr`，`String` 按长度比较和输出，详见[类型](Document/src/types.md)。
+在仓库根目录运行 `mdbook build Document`，HTML 输出到 `Document/book/`。查阅发布版本时使用同一版本的文档、编译器和标准库。
 
 ## lis compiler 编译器
 
@@ -137,40 +99,18 @@ Emitter 输出目标文件。
 
 ### 标准库
 
-标准库位于 `./Source/Std/`（构建时复制到 `Build/Binaries/lstdlib/`），
-**不再自动预加载 —— 用到的模块显式 `impt`**：
+构建将 `Source/Std/` 复制到编译器旁的 `lstdlib/`。模块通过 `impt` 显式导入。
 
-```lis
-impt math { max, abs };
-impt option { Option, unwrap_or };
-impt string { String };
-```
+~~~lis
+impt io { print, println };
 
-| 模块 | 内容 |
-|------|------|
-| `drop.lis` | `Drop` trait —— RAII 析构协议（值离开作用域时调用 `drop(self)`） |
-| `option.lis` | `Option<T>` 枚举（`Some(T)` / `None`）+ `is_some` / `is_none` / `unwrap_or` / `and` / `or` |
-| `result.lis` | `Result<T, E>` + 后缀 `?` 错误传播（`unwrap` / `expect` / `unwrap_or` / `is_ok` / `is_err`） |
-| `fmt.lis` | `Display` trait —— 打印协议；原语由编译器播种，用户类型写普通 `impl` |
-| `io.lis` | `print` / `println` / `flush` / `read_i32` `read_i64` `read_f64` / `read_word` `read_line` `read_rest` / `try_read_*` —— **打印与读取是 Lis 代码**，编译器只给字节流原语 |
-| `math.lis` | `Numeric`/`Integer` marker trait、`Copy`、12 个运算符重载 trait（`Add` … `Shr`）、`min` `max` `clamp` `abs` `fabs` `gcd` `lcm` `ipow` `sign` `is_even` `is_odd` `deg_to_rad` `rad_to_deg` `lerp`、常量 `PI`/`TWO_PI`/`HALF_PI`、`sqrt` `floor` `ceil` `round` `trunc` `fract` `cos` `sin` `tan` `exp` `log` `pow` …（浮点族同时有 libm 绑定） |
-| `chars.lis` | `is_digit` `is_alpha` `is_alphanumeric` `is_whitespace` `digit_to_int` |
-| `iterator.lis` | `Iterator<T>` trait、`Range` 迭代器、`range` `sum` `count` `first` `last` `nth` `product` |
-| `string.lis` | `String` 堆字符串（`new`/`from_lit`/`push_char`/`push_str`/`index`/`to_cstr`/`into_raw`/`from_raw`/`len`/`cap`，`impl Drop` 恰一次释放；`data`/`len`/`cap` **私有**） |
-| `vec.lis` | `Vec<T>` 堆数组（`push`/`pop`/`insert`/`remove`/`resize`/`from_elem`/`at_ref`/`at_mut`/`iter`/`iter_mut`、`Index`/`IndexMut` trait、`impl Drop` 逐元素析构；**元素可为任意类型**） |
-| `hash.lis` | `Hash` trait（哈希容器用；编译器给 i32/String 播种） |
-| `map.lis` / `set.lis` | 红黑树 `Map<K, V>` / `Set<K>`（**有序**），带序统计 `count_less`/`rank`/`kth`/`pred`/`succ` |
-| `hashmap.lis` | 链式 `HashMap<K, V>` / `HashSet<K>`（**无序**，桶序不保证） |
-| `ffi.lis` | `lis_alloc` / `lis_free` —— 给 C 侧用的分配器（`export fn`） |
+fn main() {
+    print("hello world");
+    println();
+}
+~~~
 
-编译器只保留一组**不依赖标准库**的原语（这些名字保留，用户 `fn` 同名会被拒绝）：
-
-- **字节流**：`__read_byte`（`fgetc(stdin)`）/ `__write`（`fwrite`）/ `__flush`（`fflush`）—— `io` 模块建在它们之上
-- **堆**：`__alloc` / `__free` / `__memcpy` / `__strlen`（libc），**仅标准库可用**（E3013/E3014）
-- **转换**：`to_string_i32/i64/f64/bool/char -> String` —— malloc + sprintf
-- **终止与断言**：`panic` / `assert`；**C 串**：`str_len` / `str_cmp`
-
-完整清单见 `Document/src/builtins.md`。
+接口、所有权和错误条件见[标准库参考](Document/src/stdlib.md)。
 
 ### 编译器的报错
 
@@ -181,29 +121,6 @@ impt string { String };
     73 |     let x: i32 = fib(4) as i32;
        |                  ^~~~~~~~~~~~~
 ```
-
-## 语言目前实现了什么
-
-- **类型系统**：struct、enum（带载荷的 tagged union，配合 `match`）、泛型函数与泛型
-  类型（单态化）、trait 与泛型约束（`T: Numeric` / `T: Iterator<i32>`）、引用
-  `&T` / `&mut T`、**裸指针 `*T` / `*mut T`**、函数指针、数组 `[T; N]`；
-  字段可见性 `pub` / 私有由编译器强制（E3015）
-- **所有权与安全**：move 语义、borrow checker（NLL 非词法生命周期）、悬垂引用检测、
-  字段级借用精度、**返回引用的借用溯源**（`at_ref`/`to_cstr`/`get_ref` 的借用绑定到接收者）、
-  drop glue（RAII，含枚举 tag-aware 析构）、数组越界运行时 abort、`&mut T` 独占（非 Copy，
-  配套隐式重借用）、堆的不安全操作收敛在标准库内
-- **控制流**：`if` / `while` / `for`（走 `Iterator` trait）/ `match`（穷尽性检查、
-  载荷绑定、match 表达式）
-- **运算符重载**：12 个运算符 trait，`a + b` 对实现 `Add` 的 struct 自动改写为
-  `a.add(b)`（泛型算子 `fn sum<T: Add>` 同时支持 struct 与原语）
-- **模块系统**：显式 import、模块隔离命名空间、循环导入检测（见上文）
-- **标准库**：15 个模块，含堆字符串 `String`、任意元素的 `Vec<T>`、有序 `Map`/`Set`、
-  无序 `HashMap`/`HashSet`、`print`/`read_*` —— 打印与读取本身就是 Lis 代码
-- **FFI**：`extern "C"` 调 C、`export fn` 被 C 调、回调、`#[repr(C)]` 与按值聚合体的平台 ABI、
-  `--shared` 出动态库（默认关闭，用户代码要 `--allow-ffi`）
-- **编译管线**：Lexer → Parser（含模块加载）→ HIR → MIR → 借用检查 → 泛型单态化 → LLVM IR
-
-语言的具体用法请查阅 `Examples/` 目录下的示例文件与 `Document/` 语言参考。
 
 lis 语言更多是我个人的一个编译原理实战，所以很多细节有待打磨。不过作为一个编译器的
 入门项目我觉得已经足够拿上台面：完整的编译管线、Rust 式安全模型、模块系统、FFI、一千四百多个
