@@ -13,6 +13,18 @@
 
 namespace
 {
+std::optional<std::vector<std::string>> fieldPath(const MIRPlace &place)
+{
+    std::vector<std::string> path;
+    for (const auto &projection : place.projections)
+    {
+        if (projection.kind != ProjectionKind::Field)
+            return std::nullopt;
+        path.push_back(projection.field);
+    }
+    return path;
+}
+
 bool isReachable(const MIRBody &body, BasicBlockId target)
 {
     std::vector<bool> visited(body.blocks.size());
@@ -296,9 +308,6 @@ void MIRBuilder::emitDrop(MIRPlace place)
         if (pmIt != partiallyMovedFields_.end())
         {
             emitDropPartial(place, pmIt->second);
-            // The root is now fully consumed — no further drop on any path.
-            movedLocals_.insert(place.index);
-            partiallyMovedFields_.erase(pmIt);
             return;
         }
     }
@@ -306,7 +315,13 @@ void MIRBuilder::emitDrop(MIRPlace place)
     // needsDrop() — a reference is non-Copy (for `&mut`) but owns nothing, and
     // lowering a drop of one has no glue to call.
     if (place.type && place.type->needsDrop())
+    {
+        const auto path = place.base == PlaceBase::Local ? fieldPath(place) : std::nullopt;
+        const size_t local = place.index;
         emit(MIRStmtDrop{.place = std::move(place)});
+        if (path)
+            writeSlotFlags(local, *path, false);
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -414,10 +429,10 @@ void MIRBuilder::collectDropSlots(const std::shared_ptr<Type> &type,
 {
     size_t before = out.size();
 
-    // The SAME recursion emitDropPartial() walks: a field is decomposed when
-    // it needs a drop (needsDrop(): not Copy, not a pointer/reference) and is
-    // not an array (arrays of Copy elements own nothing in v1).
-    if (auto ct = std::dynamic_pointer_cast<CustomType>(type))
+    // A custom destructor needs its whole value. An enum needs its tag to
+    // identify the initialized payload. Only plain structs decompose into fields.
+    if (auto ct = std::dynamic_pointer_cast<CustomType>(type);
+        ct && !ct->isEnum() && !ct->implementsTrait("Drop"))
     {
         for (const auto &field : ct->getFields())
         {
@@ -544,18 +559,7 @@ void MIRBuilder::emitDropDynamic(const MIRPlace &place)
         if (dynamic.count(key) && flagIt != dropFlags_.end()
             && std::holds_alternative<MIRTermUnreachable>(currentBlock().terminator))
         {
-            BasicBlockId ownedBB = newBlock("drop_owned");
-            BasicBlockId doneBB = newBlock("drop_done");
-            sealBlock(curBB_,
-                MIRTermBranch{
-                    .cond = MIROperand(MIRCopy{localPlace(flagIt->second)}),
-                    .thenBlock = ownedBB,
-                    .elseBlock = doneBB,
-                });
-            switchTo(ownedBB);
-            emit(MIRStmtDrop{.place = leaf});
-            sealBlock(curBB_, MIRTermGoto{.target = doneBB});
-            switchTo(doneBB);
+            emitGuardedDrop(MIRStmtDrop{.place = std::move(leaf)}, flagIt->second);
         }
         else if (!slotMoved(movedLocals_, partiallyMovedFields_, place.index, slot.path))
         {
@@ -568,6 +572,70 @@ void MIRBuilder::emitDropDynamic(const MIRPlace &place)
     // block-end sweep after an explicit `x;`) releases nothing. The old
     // lowering got this from movedLocals_, which cannot be path-sensitive.
     writeSlotFlags(place.index, {}, false);
+}
+
+void MIRBuilder::emitGuardedDrop(MIRStmtDrop drop, size_t flag)
+{
+    const auto owned = newBlock("drop_owned");
+    const auto done = newBlock("drop_done");
+    sealBlock(curBB_, MIRTermBranch{.cond = MIRCopy{localPlace(flag)}, .thenBlock = owned, .elseBlock = done});
+    switchTo(owned);
+    emit(std::move(drop));
+    sealBlock(curBB_, MIRTermGoto{.target = done});
+    switchTo(done);
+}
+
+void MIRBuilder::emitOverwriteDrop(const MIRPlace &place)
+{
+    if (!place.type || !place.type->needsDrop() || !std::holds_alternative<MIRTermUnreachable>(currentBlock().terminator))
+        return;
+    if (place.projections.empty())
+    {
+        if (place.base == PlaceBase::Local)
+            emitDrop(place);
+        return;
+    }
+    // An index into a raw buffer can denote uninitialized storage.
+    if (std::any_of(place.projections.begin(), place.projections.end(), [](const Projection &projection)
+            { return projection.kind == ProjectionKind::Index; }))
+        return;
+
+    const auto slots = dropSlots_.find(place.index);
+    if (place.base == PlaceBase::Local && slots != dropSlots_.end())
+    {
+        if (auto path = fieldPath(place))
+        {
+            bool tracked = false;
+            for (const auto &slot : slots->second)
+            {
+                if (slot.path.size() < path->size() || !std::equal(path->begin(), path->end(), slot.path.begin()))
+                    continue;
+
+                // A field may have been moved or discarded on an earlier path,
+                // including a loop path. Only finalize the slots still owned.
+                MIRPlace leaf = place;
+                for (size_t i = path->size(); i < slot.path.size(); ++i)
+                    leaf.projections.push_back(Projection{.kind = ProjectionKind::Field, .field = slot.path[i]});
+                leaf.type = slot.type;
+                emitGuardedDrop(MIRStmtDrop{.place = std::move(leaf), .isOverwrite = true},
+                    dropFlags_.at(slotKey(place.index, slot.path)));
+                tracked = true;
+            }
+            if (tracked)
+            {
+                // From this point the flags describe both the replacement and
+                // any sibling fields whose ownership differs across loop edges.
+                auto &dynamic = dynamicSlots_[place.index];
+                for (const auto &slot : slots->second)
+                    dynamic.insert(slotKey(place.index, slot.path));
+                return;
+            }
+        }
+    }
+
+    // Reference targets and fields inside an indivisible Drop value belong
+    // to an initialized owner and do not have separate drop flags here.
+    emit(MIRStmtDrop{.place = place, .isOverwrite = true});
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1206,36 +1274,7 @@ void MIRBuilder::buildAssign(HIRAssign *assign)
     MIRPlace lhs = buildExpr(assign->target.get());
     MIROperand value = placeToOperand(std::move(rhs));
 
-    // Drop the OLD value before overwriting a whole non-Copy local that owns
-    // one on this path — otherwise the previous owner leaks (its drop glue
-    // never runs). Not in emitAssign: buildVarDecl's initializer (and loop
-    // re-inits of a let) must not drop the local that is being (re)initialized.
-    // emitDrop respects the partial-move decomposition, so `x = x.field` drops
-    // only the other fields.
-    // The test is only 'does this place hold a value that needs a drop' —
-    // emitDrop() decides whether THIS path still owns one: statically from the
-    // moved-set for a local whose ownership is path-independent, and through
-    // the run-time drop flags for a local that was moved on only some paths.
-    // (The old `&& !movedLocals_.count(...)` skipped the drop of a
-    // conditionally-moved local, whose old value IS still owned on the paths
-    // that did not move it — overwriting it there would leak it.)
-    if (lhs.base == PlaceBase::Local && lhs.projections.empty()
-        && lhs.type && lhs.type->needsDrop())
-        emitDrop(localPlace(lhs.index));
-
-    // `*out = v` overwrites a value that lives in someone else's frame, so it is
-    // NOT covered by the drop-flag machinery above. Release the old value first
-    // (Rust does the same). This also applies to fields reached through the
-    // reference. Moving out through a reference is rejected by borrow checking.
-    // A raw buffer index can point at uninitialized storage (Vec::push).
-    // Only a dereference followed by fields identifies an existing value here.
-    if (lhs.type && lhs.type->needsDrop() && !lhs.projections.empty()
-        && lhs.projections.front().kind == ProjectionKind::Deref
-        && std::all_of(lhs.projections.begin() + 1, lhs.projections.end(), [](const Projection &projection)
-            { return projection.kind == ProjectionKind::Field; }))
-        emitDrop(lhs);
-
-    // emitAssign re-arms ownership on a whole-root-local write.
+    emitOverwriteDrop(lhs);
     emitAssign(lhs, MIRRValueUse{.operand = std::move(value)});
 }
 
@@ -1565,20 +1604,13 @@ MIRPlace MIRBuilder::buildMatch(HIRMatch *match)
         {
             movedLocals_.insert(mval.index);
             partiallyMovedFields_.erase(mval.index);
+            writeSlotFlags(mval.index, {}, false);
         }
 
         // A wildcard arm over a possibly non-Copy enum releases the active
         // payload via the whole-enum tag-aware drop glue.
         if (!borrowed && arm.isWildcard && enumHasNonCopy)
-        {
             emit(MIRStmtDrop{.place = mval});
-            movedLocals_.insert(mval.index);
-            partiallyMovedFields_.erase(mval.index);
-            // This raw drop bypasses emitDrop(), so clear the scrutinee's
-            // drop flags by hand: a later scope-end drop (emitDropDynamic)
-            // must not release the same payload a second time.
-            writeSlotFlags(mval.index, {}, false);
-        }
 
         if (arm.body)
         {

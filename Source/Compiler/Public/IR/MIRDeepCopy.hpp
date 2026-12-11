@@ -177,7 +177,7 @@ inline MIRStmtCall copy(const MIRStmtCall &call)
 
 inline MIRStmtDrop copy(const MIRStmtDrop &d)
 {
-    return {.place = copy(d.place)};
+    return {.place = copy(d.place), .isOverwrite = d.isOverwrite};
 }
 
 inline MIRStmtNop copy(const MIRStmtNop &)

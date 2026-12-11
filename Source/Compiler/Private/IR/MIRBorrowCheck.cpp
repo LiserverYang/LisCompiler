@@ -741,7 +741,8 @@ void FunctionChecker::transferStmt(const MIRStatement &stmt, State &st, bool rep
         // (`if c == 1 { let b = a; } ... drop(a)` is legal and drops nothing when
         // the branch did not run). It also never reports E3011 — the same flags
         // decide whether there is anything to release.
-        checkDiscardedPlace(drop->place, report);
+        if (!drop->isOverwrite)
+            checkDiscardedPlace(drop->place, report);
         markMoved(drop->place, st);
         return;
     }
@@ -900,7 +901,11 @@ void FunctionChecker::checkAssignTarget(const MIRPlace &place, const State &st, 
         return;
     }
 
-    if (hasPath(ls.moved, MovePath{}))
+    const auto movedAncestor = [&](const MovePath &path)
+    {
+        return path.size() < info.path.size() && pathsOverlap(path, info.path);
+    };
+    if (hasPath(ls.moved, MovePath{}) || std::any_of(ls.moved.begin(), ls.moved.end(), movedAncestor) || std::any_of(ls.dropped.begin(), ls.dropped.end(), movedAncestor))
         logAt(place, "use of moved value: '" + rootName + "'", E_UseOfMovedValue);
 }
 
@@ -1057,27 +1062,21 @@ bool FunctionChecker::referenceMoveForbidden(const MIRPlace &place, const PlaceI
 
 bool FunctionChecker::dropOwnerForbidden(const MIRPlace &place, const PlaceInfo &info, bool report)
 {
-    // E0509: a field cannot leave a value whose type implements Drop — the
-    // destructor releases that type's fields as a whole. The owner is the type
-    // the LAST field projection reads out of.
-    const size_t ownerUpTo = place.projections.empty()
-                                 ? 0
-                                 : (place.projections.back().kind == ProjectionKind::Field
-                                           ? place.projections.size() - 1
-                                           : place.projections.size());
-    std::shared_ptr<Type> owner = typeAfter(body_.locals[info.root].type, place, ownerUpTo);
-    while (owner && owner->getKind() == Type::Kind::Reference)
-        owner = std::static_pointer_cast<ReferenceType>(owner)->getBaseType();
-    if (!owner || owner->getKind() != Type::Kind::Custom)
-        return false;
-    auto custom = std::static_pointer_cast<CustomType>(owner);
-    if (!custom->implementsTrait("Drop"))
-        return false;
-    logAt(place,
-        "cannot move out of '" + custom->getName()
-            + "': the type implements Drop, so its fields are released together by its own destructor.",
-        E_MoveOutOfDropType);
-    return true;
+    // Moving a descendant would leave any enclosing Drop value incomplete.
+    for (size_t i = 0; i < place.projections.size(); ++i)
+    {
+        if (place.projections[i].kind != ProjectionKind::Field)
+            continue;
+        const auto owner = std::dynamic_pointer_cast<CustomType>(typeAfter(body_.locals[info.root].type, place, i));
+        if (!owner || !owner->implementsTrait("Drop"))
+            continue;
+        logAt(place,
+            "cannot move out of '" + owner->getName()
+                + "': the type implements Drop, so its fields are released together by its own destructor.",
+            E_MoveOutOfDropType);
+        return true;
+    }
+    return false;
 }
 
 void FunctionChecker::checkDiscardedPlace(const MIRPlace &place, bool report)

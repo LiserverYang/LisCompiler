@@ -234,6 +234,7 @@ struct MIRStmtCall
 struct MIRStmtDrop
 {
     MIRPlace place;
+    bool isOverwrite = false; // cleanup before replacing a value, rather than discarding a field
 }; // explicit drop (destructor hook)
 struct MIRStmtNop
 {

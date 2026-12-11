@@ -1604,6 +1604,122 @@ TEST_F(RuntimeTest, OverwritingBorrowedFieldDropsOldValue)
         0);
 }
 
+TEST_F(RuntimeTest, OverwritingOwnedGenericFieldDropsItAfterEvaluatingRhs)
+{
+    for (unsigned optimization : {0u, 2u})
+    {
+        emitOptLevel_ = optimization;
+        expectRunWithPrologue(R"lis(
+            struct Slot<T> { pub item: T }
+            fn next() -> Item {
+                if ctr != 0 { panic("old value dropped before evaluating the replacement"); }
+                ret Item { v: 2 };
+            }
+            fn replace<T>(owner: Slot<T>, replacement: T) -> T {
+                let mut slot = owner;
+                slot.item = replacement;
+                ret slot.item;
+            }
+            fn main() -> i32 {
+                {
+                    let mut slot = Slot { item: Item { v: 1 } };
+                    slot.item = next();
+                    if ctr != 1 || slot.item.v != 2 { ret 1; }
+                    let result = replace(slot, Item { v: 3 });
+                    if ctr != 2 || result.v != 3 { ret 2; }
+                }
+                ret ctr - 3;
+            }
+        )lis",
+            kDropCounterPrologue,
+            0);
+    }
+}
+
+TEST_F(RuntimeTest, OverwritingConditionallyMovedOrDiscardedFieldDropsOnlyOwnedValue)
+{
+    expectRunWithPrologue(R"lis(
+        struct Slot { pub item: Item, pub sibling: Item }
+        fn replace(mode: i32) -> i32 {
+            let start = ctr;
+            let mut slot = Slot { item: Item { v: 1 }, sibling: Item { v: 3 } };
+            while mode == 1 {
+                let old = slot.item;
+                let sibling = slot.sibling;
+                if old.v != 1 || sibling.v != 3 { ret 1; }
+                break;
+            }
+            if mode == 2 { slot.item; }
+            slot.item = Item { v: 2 };
+            if ctr != start + 1 + ((mode == 1) as i32) || slot.item.v != 2 { ret 2; }
+            ret 0;
+        }
+        fn main() -> i32 {
+            if replace(0) != 0 || replace(1) != 0 || replace(2) != 0 { ret 1; }
+            ret ctr - 9;
+        }
+    )lis",
+        kDropCounterPrologue,
+        0);
+}
+
+TEST_F(RuntimeTest, OverwritingPartiallyMovedNestedFieldDropsRemainingChildren)
+{
+    expectRunWithPrologue(R"lis(
+        struct Pair { pub first: Item, pub second: Item }
+        struct Outer { pub pair: Pair, pub sibling: Item }
+        fn main() -> i32 {
+            {
+                let mut outer = Outer {
+                    pair: Pair { first: Item { v: 1 }, second: Item { v: 2 } },
+                    sibling: Item { v: 3 }
+                };
+                let taken = outer.pair.first;
+                outer.pair = Pair { first: Item { v: 4 }, second: Item { v: 5 } };
+                if ctr != 1 || taken.v != 1 || outer.sibling.v != 3 { ret 1; }
+            }
+            ret ctr - 5;
+        }
+    )lis",
+        kDropCounterPrologue,
+        0);
+}
+
+TEST_F(RuntimeTest, OverwritingFieldsPreservesEnumAndCustomDestructorGlue)
+{
+    expectRunWithPrologue(R"lis(
+        enum Choice { A(Item), B(Item), Empty }
+        struct Owner { pub item: Item }
+        impl Drop for Owner { fn drop(self) { ctr = ctr + 10; } }
+        struct Outer { pub choice: Choice, pub owner: Owner }
+        fn main() -> i32 {
+            {
+                let mut outer = Outer {
+                    choice: Choice::B(Item { v: 1 }),
+                    owner: Owner { item: Item { v: 2 } }
+                };
+                outer.choice = Choice::Empty;
+                if ctr != 1 { ret 1; }
+                outer.owner.item = Item { v: 3 };
+                if ctr != 2 { ret 2; }
+                outer.owner = Owner { item: Item { v: 4 } };
+                if ctr != 12 { ret 3; }
+            }
+            ret ctr - 22;
+        }
+    )lis",
+        kDropCounterPrologue,
+        0);
+}
+
+TEST_F(RuntimeTest, FieldOverwriteRejectsAFieldInsideAMovedParent)
+{
+    expectCompileFail("struct Item { pub v: i32 } struct Inner { pub item: Item } struct Outer { pub inner: Inner }"
+                      "fn main() { let mut outer = Outer { inner: Inner { item: Item { v: 1 } } };"
+                      " let old = outer.inner; outer.inner.item = Item { v: 2 }; }",
+        "use of moved value: 'outer'");
+}
+
 TEST_F(RuntimeTest, VecNonCopyDropRunsOncePerElement)
 {
     // Leaving the block destroys the Vec, which destroys its three elements.

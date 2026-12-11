@@ -263,6 +263,8 @@ private:
      *  flags (a drop consumes whatever it released, so a second drop site on
      *  the same path releases nothing). */
     void emitDropDynamic(const MIRPlace &place);
+    void emitGuardedDrop(MIRStmtDrop drop, size_t flag);
+    void emitOverwriteDrop(const MIRPlace &place);
 
     // ── expression builders ───────────────────────────────────────────────────
     // Every buildExpr* returns the MIRPlace that holds the result.
