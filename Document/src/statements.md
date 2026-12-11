@@ -36,7 +36,9 @@ return_statement = "ret" [ expression ] ";"
 if_statement = "if" expression statement [ "else" statement ]
 ```
 
-`ret expr;` 求值并交出结果，执行本次函数调用的作用域清理，再返回调用点。`ret;` 用于 `void` 函数。`void` 函数执行完函数体时正常返回。具有值结果的函数必须在正常返回的路径上提供该结果。参考实现的检查边界见[实现范围](./limitations.md)。
+`ret expr;` 求值并交出结果，执行本次函数调用的作用域清理，再返回调用点。`ret;` 用于 `void` 函数。`void` 函数执行完函数体时正常返回。
+
+声明了返回值的函数必须在每条可达路径上返回相应类型的值或发散。如果存在可达路径直接走到函数体末尾，编译器报 E3001。例如，`fn f(flag: bool) -> i32 { if flag { ret 1; } }` 的假分支缺少返回。没有可达退出路径的 `while true` 循环可以作为发散路径。
 
 `if` 条件必须为 `bool`。条件为真时执行首个分支，为假时执行存在的 `else` 分支。值选择可写为[匹配表达式](./match.md)。
 
