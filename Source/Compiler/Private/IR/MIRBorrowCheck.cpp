@@ -338,7 +338,13 @@ private:
 
     // A shared loan can have several live copies, including different holders
     // on different incoming edges. Join the pairs, not just the loan IDs.
-    using ActiveBorrows = std::set<std::pair<size_t, size_t>>;
+    struct Holder
+    {
+        size_t local;
+        MovePath path;
+        auto operator<=>(const Holder &) const = default;
+    };
+    using ActiveBorrows = std::set<std::pair<size_t, Holder>>;
     ActiveBorrows *activeNow_ = nullptr;
     /// The state AFTER a block's statements. A successor joins its
     /// predecessors' OUT states — joining their IN states would lose every
@@ -453,8 +459,6 @@ private:
     /// The whole local a statement copies/moves its value FROM (SIZE_MAX when the
     /// statement is not a plain reference copy).
     size_t copySourceOf(const MIRStatement &stmt) const;
-    /// Every whole local the statement READS (operands and place roots).
-    void sourceLocalsOf(const MIRStatement &stmt, std::vector<size_t> &out) const;
     /// Does a value of this type carry a reference TO `pointee` (directly, or in
     /// a struct field, recursively)? This is the precise question for a CARRIER
     /// assignment: `__it = call iter(__src)` returns a VecIter whose
@@ -490,7 +494,6 @@ private:
     /// Make the destination of a reference-returning call the holder of the
     /// borrow it derives from (see the definition for the four conditions).
     void collectCallResultBorrow(size_t blockIndex, size_t stmtIndex, const MIRStmtCall &call);
-    size_t wholeLocalDefinedBy(const MIRStatement &stmt) const;
     std::string borrowName(const MIRPlace &place) const;
 };
 
@@ -660,7 +663,7 @@ void FunctionChecker::run()
                 next.insert(borrowOut[p].begin(), borrowOut[p].end());
             // A loan needed on a sibling edge is not live on this one.
             std::erase_if(next, [&](const auto &loan)
-                { return !liveIn_[b][loan.second]; });
+                { return !liveIn_[b][loan.second.local]; });
             ActiveBorrows nextOut = next;
             State scratch = in_[b];
             transfer(b, body_.blocks[b], scratch, /*report=*/false, &nextOut);
@@ -704,7 +707,7 @@ State FunctionChecker::transfer(size_t blockIndex, const MIRBasicBlock &block, c
         const std::vector<char> &liveOut = liveOut_[blockIndex];
         for (auto it = activeNow_->begin(); it != activeNow_->end();)
         {
-            const size_t holder = it->second;
+            const size_t holder = it->second.local;
             if (holder >= liveOut.size() || !liveOut[holder])
                 it = activeNow_->erase(it);
             else
@@ -1179,16 +1182,6 @@ size_t FunctionChecker::addBorrow(const MIRPlace &place, size_t holder, size_t p
     return borrows_.size() - 1;
 }
 
-void FunctionChecker::sourceLocalsOf(const MIRStatement &stmt, std::vector<size_t> &out) const
-{
-    const size_t localCount = body_.locals.size();
-    std::vector<char> reads(localCount, 0), writes(localCount, 0);
-    collectStmtAccess(stmt, reads, writes);
-    for (size_t i = 0; i < localCount; ++i)
-        if (reads[i])
-            out.push_back(i);
-}
-
 bool FunctionChecker::carriesReference(const std::shared_ptr<Type> &ty, int depth) const
 {
     if (!ty || depth > 4)
@@ -1431,24 +1424,6 @@ bool FunctionChecker::derefIsReference(const PlaceInfo &info, const MIRPlace &pl
 std::string FunctionChecker::borrowName(const MIRPlace &place) const
 {
     return displayName(place);
-}
-
-size_t FunctionChecker::wholeLocalDefinedBy(const MIRStatement &stmt) const
-{
-    const MIRPlace *lhs = nullptr;
-    if (auto *as = std::get_if<MIRStmtAssign>(&stmt))
-        lhs = &as->lhs;
-    else if (auto *call = std::get_if<MIRStmtCall>(&stmt))
-    {
-        if (call->dest.has_value())
-            lhs = &*call->dest;
-    }
-    if (!lhs)
-        return SIZE_MAX;
-    const PlaceInfo info = describePlace(*lhs);
-    if (!info.isLocal || info.throughDeref || !info.path.empty())
-        return SIZE_MAX;
-    return info.root;
 }
 
 void FunctionChecker::collectBorrowSites()
@@ -1890,7 +1865,7 @@ void FunctionChecker::checkAccessRaw(const MIRPlace &target, AccessKind kind, co
             continue;
         // Using a reference is GRANTED by the borrows that produced it: they are
         // what makes the access legal in the first place.
-        if (std::find(exempt.begin(), exempt.end(), entry.second) != exempt.end())
+        if (std::find(exempt.begin(), exempt.end(), entry.second.local) != exempt.end())
             continue;
 
         bool conflict = false;
@@ -2059,30 +2034,76 @@ void FunctionChecker::settleBorrows(size_t blockIndex, size_t stmtIndex, const M
     auto site = borrowSites_.find({blockIndex, stmtIndex});
     const bool creates = (site != borrowSites_.end());
     const std::vector<char> &live = liveAfter_[blockIndex][stmtIndex];
-    const size_t redefined = wholeLocalDefinedBy(stmt);
-    const size_t copySource = copySourceOf(stmt);
-
+    const auto *assign = std::get_if<MIRStmtAssign>(&stmt);
+    const auto *call = std::get_if<MIRStmtCall>(&stmt);
+    const auto *lhs = assign ? &assign->lhs : (call && call->dest ? &*call->dest : nullptr);
+    const PlaceInfo dest = lhs ? describePlace(*lhs) : PlaceInfo{};
+    const bool writes = dest.isLocal && !dest.throughDeref;
+    const bool transfers = writes && live[dest.root] && carriesReference(lhs->type);
     ActiveBorrows next;
-    std::vector<size_t> sources;
-    const auto destType = redefined != SIZE_MAX ? body_.locals[redefined].type : nullptr;
-    if (copySource == SIZE_MAX && carriesReference(destType))
-        sourceLocalsOf(stmt, sources);
-
     for (const auto &[id, holder] : active)
     {
-        // A copy does not end the source's lifetime. A move, on the other
-        // hand, has no further legal reads and naturally dies by liveness.
-        if (holder != redefined && live[holder])
+        // Overwriting one field does not release its siblings, and copying
+        // a shared reference does not release the source.
+        const bool replaced = writes && holder.local == dest.root
+                              && holder.path.size() >= dest.path.size()
+                              && std::equal(dest.path.begin(), dest.path.end(), holder.path.begin());
+        if (!replaced && live[holder.local])
             next.emplace(id, holder);
-        if (redefined == SIZE_MAX || !live[redefined])
+        if (!transfers)
             continue;
-        if (holder == copySource || (std::find(sources.begin(), sources.end(), holder) != sources.end() && (carriesReferenceTo(destType, borrows_[id].place.type) || referencesFlowInto(destType, body_.locals[holder].type))))
-            next.emplace(id, redefined);
+
+        // Translate paths relative to the selected source subtree. An opaque
+        // call result can rearrange its fields, so retain no relative suffix.
+        auto carry = [&](const MIRPlace *source, MovePath prefix, bool opaque = false)
+        {
+            if (!source || source->base != PlaceBase::Local || source->index != holder.local)
+                return;
+            const auto from = describePlace(*source);
+            if (!pathsOverlap(from.path, holder.path))
+                return;
+            if (!opaque && !from.throughDeref && holder.path.size() > from.path.size())
+                prefix.insert(prefix.end(), holder.path.begin() + from.path.size(), holder.path.end());
+            next.emplace(id, Holder{dest.root, std::move(prefix)});
+        };
+        if (assign)
+        {
+            if (const auto *use = std::get_if<MIRRValueUse>(&assign->rhs))
+                carry(operandPlace(use->operand), dest.path);
+            else if (const auto *init = std::get_if<MIRRValueStructInit>(&assign->rhs))
+            {
+                for (const auto &[name, field] : init->fields)
+                {
+                    if (!carriesReference(typeOfOperand(field)))
+                        continue;
+                    auto path = dest.path;
+                    path.push_back(name);
+                    carry(operandPlace(field), std::move(path));
+                }
+            }
+            else if (const auto *ref = std::get_if<MIRRValueRef>(&assign->rhs))
+            {
+                // Borrowing a reference (or its container) keeps the inner
+                // borrow alive even after the original binding's last read.
+                if (carriesReference(ref->place.type))
+                    carry(&ref->place, dest.path, true);
+            }
+        }
+        else if (call)
+        {
+            const int index = provenanceArgOf(*call);
+            if (index >= 0 && static_cast<size_t>(index) < call->args.size())
+            {
+                const auto &arg = call->args[index];
+                if (carriesReferenceTo(lhs->type, borrows_[id].place.type) || referencesFlowInto(lhs->type, typeOfOperand(arg)))
+                    carry(operandPlace(arg), dest.path, true);
+            }
+        }
     }
     if (creates)
         for (size_t id : site->second)
             if (live[borrows_[id].holder])
-                next.emplace(id, borrows_[id].holder);
+                next.emplace(id, Holder{borrows_[id].holder, {}});
     active.swap(next);
 }
 

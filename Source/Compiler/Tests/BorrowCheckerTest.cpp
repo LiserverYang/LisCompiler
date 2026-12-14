@@ -239,6 +239,46 @@ TEST_F(BorrowCheckerTest, ReturningWholeCarrierStillChecksOtherFields)
         "does not live long enough");
 }
 
+TEST_F(BorrowCheckerTest, ProjectedWriteTransfersLoanIntoNewField)
+{
+    expectError("struct Pair { pub a: &i32, pub b: &i32 }"
+                " fn f() -> i32 { let mut x = 1; let y = 2; let mut h = Pair { a: &y, b: &y };"
+                " h.b = &x; x = 3; ret *h.b; }",
+        "E4003");
+}
+
+TEST_F(BorrowCheckerTest, OverwritingOneFieldReleasesOnlyItsLoan)
+{
+    expectOk("struct Pair { pub a: &i32, pub b: &i32 }"
+             " fn f() -> i32 { let mut x = 1; let y = 2; let mut h = Pair { a: &x, b: &y };"
+             " h.a = &y; x = 3; ret *h.a + *h.b; }");
+    expectError("struct Pair { pub a: &i32, pub b: &i32 }"
+                " fn f() -> i32 { let mut x = 1; let y = 2; let mut h = Pair { a: &x, b: &x };"
+                " h.a = &y; x = 3; ret *h.b; }",
+        "E4003");
+}
+
+TEST_F(BorrowCheckerTest, ExtractingReferenceDoesNotCarrySiblingLoan)
+{
+    expectOk("struct Pair { pub a: &i32, pub b: &i32 }"
+             " fn f() -> i32 { let mut x = 1; let y = 2; let h = Pair { a: &x, b: &y };"
+             " let r = h.b; x = 3; ret *r; }");
+}
+
+TEST_F(BorrowCheckerTest, PassingFieldThroughCallKeepsSelectedLoan)
+{
+    expectError("struct Pair { pub a: &i32, pub b: &i32 }"
+                " fn id(x: &i32) -> &i32 { ret x; }"
+                " fn f() -> i32 { let mut x = 1; let y = 2; let h = Pair { a: &y, b: &x };"
+                " let r = id(h.b); x = 3; ret *r; }",
+        "E4003");
+}
+
+TEST_F(BorrowCheckerTest, ReferenceToReferenceKeepsInnerLoan)
+{
+    expectError("fn f() -> i32 { let mut x = 1; let p = &x; let q = &p; x = 2; ret **q; }", "E4003");
+}
+
 // ── P2 regression: SelfType interning must not drop receiver mutability ───────
 // createSelf was keyed by trait name only, so a trait mixing `&self` and
 // `&mut self` shared ONE SelfType: the `&mut self` method's receiver lost its
