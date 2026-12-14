@@ -2286,7 +2286,7 @@ std::unique_ptr<StructInitExpr> Parser::parseStructInitialization(Token typeName
             consume(TokenCode::COLON, "expected ':' after member name", E_ExpectACOLON);
             auto expr = parseExpression();
             init->memberInits.emplace_back(name, std::move(expr));
-        } while (match(TokenCode::COMMA));
+        } while (match(TokenCode::COMMA) && !check(TokenCode::RBRACE));
 
         consume(TokenCode::RBRACE, "expected '}' after struct initializer", E_ExpectARBRACE);
     }

@@ -1028,6 +1028,18 @@ TEST_F(ParserTest, BinaryOpIsLeftAssociative)
     EXPECT_EQ(inner->op, "-");
 }
 
+TEST_F(ParserTest, StructInitAllowsOneTrailingComma)
+{
+    parseSource("struct P { pub x: i32 } fn f() { let p = P { x: 42, }; }");
+    EXPECT_EQ(Logger::GetErrorCount(), 0);
+}
+
+TEST_F(ParserTest, StructInitRejectsRepeatedComma)
+{
+    parseSource("struct P { pub x: i32 } fn f() { let p = P { x: 42,, }; }");
+    EXPECT_GT(Logger::GetErrorCount(), 0);
+}
+
 TEST_F(ParserTest, StructInitHasMembers)
 {
     parseSource("struct P { pub x: i32, pub y: i32 } fn main() -> i32 { let p = P { x: 1, y: 2 }; ret 0; }");
