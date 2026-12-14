@@ -113,12 +113,17 @@ public:
         verifyPlace(statement.lhs);
         std::visit(*this, statement.rhs);
         // Source-level returns write to _0 before running their scope cleanup.
-        if (concrete_ && statement.lhs.base != PlaceBase::Global && statement.lhs.index == 0 && statement.lhs.projections.empty())
-            verifyValue(function_.body.returnType, rvalueType(statement.rhs), "return value");
+        if (!concrete_)
+            return;
+        const auto &lhs = statement.lhs;
+        const bool returns = lhs.base != PlaceBase::Global && lhs.index == 0 && lhs.projections.empty();
+        verifyValue(placeType(lhs), rvalueType(statement.rhs), returns ? "return value" : "assignment");
     }
 
     void operator()(const MIRStmtCall &call) const
     {
+        if (call.isIndirect && call.isExtern)
+            fail("conflicting call kinds for " + call.funcName);
         if (!call.isIndirect)
         {
             const auto *symbol = std::get_if<MIRConst>(&call.callee);
@@ -133,9 +138,13 @@ public:
         std::visit(*this, call.callee);
         for (const auto &argument : call.args)
             std::visit(*this, argument);
-        if (concrete_ && !call.genericParams.empty())
+        if (!concrete_)
+            return;
+        if (!call.genericParams.empty())
             fail("uninstantiated call to " + call.funcName);
-        if (concrete_ && !call.isIndirect && !call.isExtern && classifyBuiltin(call.funcName) == BuiltinCategory::NotBuiltin)
+        if (call.isIndirect || call.isExtern)
+            verifyTypedCall(call);
+        else if (classifyBuiltin(call.funcName) == BuiltinCategory::NotBuiltin)
             verifyDirectCall(call);
     }
 
@@ -180,7 +189,7 @@ private:
     const FunctionMap &functions_;
     const bool concrete_;
     std::optional<BasicBlockId> block_;
-    std::unordered_set<const Type *> checkedTypes_;
+    mutable std::unordered_set<const Type *> checkedTypes_;
 
     [[noreturn]] void fail(std::string_view message) const
     {
@@ -267,22 +276,67 @@ private:
         const auto &body = target->second->body;
         if (body.argCount >= body.locals.size())
             fail("invalid signature for " + call.funcName);
-        if (call.args.size() != body.argCount)
-            fail("call to " + call.funcName + ": expected " + std::to_string(body.argCount) + " arguments, got " + std::to_string(call.args.size()));
+        verifySignature(call, body.argCount, false, body.returnType, [&](size_t i)
+            { return body.locals[i + 1].type; });
+    }
 
-        for (size_t i = 0; i < call.args.size(); ++i)
-            verifyValue(body.locals[i + 1].type, operandType(call.args[i]), "argument " + std::to_string(i + 1) + " of " + call.funcName);
+    void verifyTypedCall(const MIRStmtCall &call) const
+    {
+        // LLVM reconstructs these signatures from the operand itself. A stale
+        // place type would bypass a check against the local table alone.
+        const auto &type = operandType(call.callee);
+        const auto *signature = dynamic_cast<const FunctionType *>(type.get());
+        if (!signature || signature->isGeneric())
+            fail("invalid function type for " + call.funcName);
+        verifyConcreteType(type);
+        if (call.isIndirect)
+        {
+            const auto *copy = std::get_if<MIRCopy>(&call.callee);
+            const auto *move = std::get_if<MIRMove>(&call.callee);
+            if (!copy && !move)
+                fail("invalid indirect call target " + call.funcName);
+            const auto &stored = copy ? copy->place.type : move->place.type;
+            if (!stored || !type->equals(stored))
+                fail("invalid indirect call target " + call.funcName);
+        }
+        const auto &params = signature->getParams();
+        verifySignature(call, params.size(), signature->isVarArg(), signature->getReturnType(), [&](size_t i)
+            { return params[i]; });
+    }
+
+    template <class ParameterType>
+    void verifySignature(const MIRStmtCall &call, size_t fixed, bool variadic, const std::shared_ptr<Type> &result, ParameterType parameterType) const
+    {
+        if (call.args.size() < fixed || (!variadic && call.args.size() != fixed))
+            fail("call to " + call.funcName + ": expected " + (variadic ? "at least " : "") + std::to_string(fixed) + " arguments, got " + std::to_string(call.args.size()));
+
+        for (size_t i = 0; i < fixed; ++i)
+            verifyValue(parameterType(i), operandType(call.args[i]), "argument " + std::to_string(i + 1) + " of " + call.funcName);
+
+        // C requires the caller to supply already promoted scalar arguments.
+        for (size_t i = fixed; i < call.args.size(); ++i)
+        {
+            const auto &actual = operandType(call.args[i]);
+            verifyConcreteType(actual);
+            if (const auto *primitive = dynamic_cast<const PrimitiveType *>(actual.get()))
+            {
+                using K = PrimitiveType::PrimKind;
+                const auto kind = primitive->getPrimKind();
+                if (kind != K::I32 && kind != K::I64 && kind != K::F64)
+                    fail("invalid variadic argument " + std::to_string(i + 1) + " of " + call.funcName);
+            }
+        }
 
         if (call.dest)
         {
             const auto &dest = placeType(*call.dest);
             // Void and never calls may carry a matching result temp with no storage.
-            if (!dest || !body.returnType || !dest->equals(body.returnType))
-                verifyValue(dest, body.returnType, "result of " + call.funcName);
+            if (!dest || !result || !dest->equals(result))
+                verifyValue(dest, result, "result of " + call.funcName);
         }
     }
 
-    void verifyConcreteType(const std::shared_ptr<Type> &type)
+    void verifyConcreteType(const std::shared_ptr<Type> &type) const
     {
         if (!type)
             fail("missing type in concrete function");

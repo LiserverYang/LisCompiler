@@ -133,6 +133,92 @@ TEST(MIRVerifierTest, ChecksConcreteDirectCallSignatures)
     EXPECT_NO_THROW(mir::verify(program, mir::VerificationStage::AfterMonomorphization));
 }
 
+TEST(MIRVerifierTest, ChecksIndirectCallsAgainstTheLoadedFunction)
+{
+    auto program = programWithEmptyMain();
+    auto &body = program.functions.front()->body;
+    const auto i32 = std::make_shared<PrimitiveType>(PrimitiveType::PrimKind::I32);
+    const auto boolean = std::make_shared<PrimitiveType>(PrimitiveType::PrimKind::BOOL);
+    const auto signature = std::make_shared<FunctionType>(std::vector<std::shared_ptr<Type>>{i32}, i32);
+    body.locals.push_back(MIRLocal{.index = 1, .type = signature});
+    body.locals.push_back(MIRLocal{.index = 2, .type = i32});
+    auto &call = std::get<MIRStmtCall>(body.blocks.front().stmts.emplace_back(MIRStmtCall{
+        .dest = MIRPlace{.base = PlaceBase::Local, .index = 2, .type = i32},
+        .callee = MIRCopy{.place = MIRPlace{.base = PlaceBase::Local, .index = 1, .type = signature}},
+        .funcName = "callback",
+        .args = {MIRConst{.kind = MIRConst::Kind::Int, .value = int64_t{42}, .type = i32}},
+        .isIndirect = true}));
+    EXPECT_NO_THROW(mir::verify(program, mir::VerificationStage::AfterMonomorphization));
+    call.isExtern = true;
+    expectInvalidConcreteMIR(program, "conflicting call kinds");
+    call.isExtern = false;
+    body.locals[1].type = i32;
+    expectInvalidConcreteMIR(program, "invalid function type for callback");
+    body.locals[1].type = signature;
+    std::get<MIRCopy>(call.callee).place.type = i32;
+    expectInvalidConcreteMIR(program, "invalid indirect call target callback");
+    call.callee = MIRMove{.place = MIRPlace{.base = PlaceBase::Local, .index = 1, .type = signature}};
+    body.locals[2].type = boolean;
+    expectInvalidConcreteMIR(program, "result of callback: expected bool, got int32");
+    body.locals[2].type = i32;
+    call.args.front() = MIRConst{.kind = MIRConst::Kind::Bool, .value = true, .type = boolean};
+    expectInvalidConcreteMIR(program, "argument 1 of callback: expected int32, got bool");
+    call.args.clear();
+    expectInvalidConcreteMIR(program, "call to callback: expected 1 arguments, got 0");
+}
+
+TEST(MIRVerifierTest, ChecksExternalFixedPrefixAndVariadicPromotions)
+{
+    auto program = programWithEmptyMain();
+    auto &body = program.functions.front()->body;
+    const auto i32 = std::make_shared<PrimitiveType>(PrimitiveType::PrimKind::I32);
+    const auto boolean = std::make_shared<PrimitiveType>(PrimitiveType::PrimKind::BOOL);
+    const std::vector<std::shared_ptr<Type>> params{i32};
+    auto &call = std::get<MIRStmtCall>(body.blocks.front().stmts.emplace_back(MIRStmtCall{
+        .callee = MIRConst{.kind = MIRConst::Kind::String, .value = std::string("log_event")},
+        .funcName = "log_event",
+        .isExtern = true}));
+    expectInvalidConcreteMIR(program, "invalid function type for log_event");
+    auto &type = std::get<MIRConst>(call.callee).type;
+    type = std::make_shared<FunctionType>(std::vector<std::shared_ptr<Type>>{}, params, body.returnType, true);
+    expectInvalidConcreteMIR(program, "expected at least 1 arguments, got 0");
+    const MIRConst flag{.kind = MIRConst::Kind::Bool, .value = false, .type = boolean};
+    const MIRConst number{.kind = MIRConst::Kind::Int, .value = int64_t{7}, .type = i32};
+    call.args = {flag};
+    expectInvalidConcreteMIR(program, "argument 1 of log_event");
+    call.args = {number};
+    EXPECT_NO_THROW(mir::verify(program, mir::VerificationStage::AfterMonomorphization));
+    call.args.push_back(flag);
+    expectInvalidConcreteMIR(program, "invalid variadic argument 2 of log_event");
+    call.args.back() = number;
+    EXPECT_NO_THROW(mir::verify(program, mir::VerificationStage::AfterMonomorphization));
+    type = std::make_shared<FunctionType>(params, body.returnType);
+    expectInvalidConcreteMIR(program, "expected 1 arguments, got 2");
+}
+
+TEST(MIRVerifierTest, ChecksLocalGlobalAndProjectedWrites)
+{
+    auto program = programWithEmptyMain();
+    auto &body = program.functions.front()->body;
+    const auto i32 = std::make_shared<PrimitiveType>(PrimitiveType::PrimKind::I32);
+    const auto boolean = std::make_shared<PrimitiveType>(PrimitiveType::PrimKind::BOOL);
+    body.locals.push_back(MIRLocal{.index = 1, .type = i32});
+    auto &write = std::get<MIRStmtAssign>(body.blocks.front().stmts.emplace_back(MIRStmtAssign{
+        .lhs = MIRPlace{.base = PlaceBase::Local, .index = 1, .type = boolean},
+        .rhs = MIRRValueUse{.operand = MIRConst{.kind = MIRConst::Kind::Bool, .value = true, .type = boolean}},
+        .isDeclaration = true}));
+    EXPECT_NO_THROW(mir::verify(program, mir::VerificationStage::BeforeBorrowCheck));
+    expectInvalidConcreteMIR(program, "assignment: expected int32, got bool");
+    write.isDeclaration = false;
+    write.lhs = MIRPlace{.base = PlaceBase::Global, .name = "counter", .type = i32};
+    expectInvalidConcreteMIR(program, "assignment: expected int32, got bool");
+    body.locals[1].type = std::make_shared<ReferenceType>(i32, true);
+    write.lhs = MIRPlace{.base = PlaceBase::Local, .index = 1, .projections = {{.kind = ProjectionKind::Deref}}, .type = i32};
+    expectInvalidConcreteMIR(program, "assignment: expected int32, got bool");
+    write.rhs = MIRRValueUse{.operand = MIRConst{.kind = MIRConst::Kind::Int, .value = int64_t{42}, .type = i32}};
+    EXPECT_NO_THROW(mir::verify(program, mir::VerificationStage::AfterMonomorphization));
+}
+
 TEST(MIRVerifierTest, ChecksReturnValuesAndImplicitReturnSlot)
 {
     auto program = programWithEmptyMain();
