@@ -5,6 +5,24 @@
 
 #include "RuntimeTestFixture.hpp"
 
+TEST_F(RuntimeTest, CallResultsSupportFieldAndMethodSuffixes)
+{
+    expectRun(R"lis(
+        struct Wrap<T> { pub item: T }
+        fn wrap<T>(item: T) -> Wrap<T> { ret Wrap { item: item }; }
+        struct Counter { pub value: i32 }
+        impl Counter {
+            fn read(self: &Counter) -> i32 { ret self.value; }
+        }
+        fn make() -> Counter { ret Counter { value: 21 }; }
+        fn main() -> i32 {
+            if make().read() as i64 != 21 as i64 { ret 1; }
+            ret wrap<i32>(21).item + make().value - 42;
+        }
+    )lis",
+        0);
+}
+
 // P8: the HIR printer's tree walk must include value-match arm tail expressions.
 // Before the fix getHIRChildren(HIRMatch) only walked arm.body, so
 // `Some(v) => v + 1` arms were invisible in --print-hir.

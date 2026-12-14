@@ -2426,24 +2426,9 @@ std::unique_ptr<Expr> Parser::parseFunctionCall(Token name)
 
     consume(TokenCode::RPAREN, "expected ')' after arguments", E_ExpectARPAREN);
 
-    // (obj.method())
-    if (match(TokenCode::DOT))
-    {
-        PositionRecorder chainRecorder(this, nullptr);
-        auto memberCall = std::make_unique<MemberFunctionCall>();
-        chainRecorder.bindNode(memberCall.get());
-
-        memberCall->object = std::move(call);
-        memberCall->methodName = consume(TokenCode::IDENTIFIER, "expected method name", E_ExpectAnIdentifier).value;
-        consume(TokenCode::LPAREN, "expected '(' after method name", E_ExpectALBRACE);
-        if (check(TokenCode::LT)) memberCall->genericParams = parseCallGenericParams();
-        memberCall->arguments = parseArgumentList();
-
-        consume(TokenCode::RPAREN, "expected ')' after arguments", E_ExpectARBRACE);
-        return memberCall;
-    }
-
-    return call;
+    // A dot after a call can start a field access or a method call.
+    // Parse the same suffix chain as for a named value, before any cast.
+    return parseMemberAccessChain(std::move(call));
 }
 
 std::vector<std::unique_ptr<Expr>> Parser::parseArgumentList()
