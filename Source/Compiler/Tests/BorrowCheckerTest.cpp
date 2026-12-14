@@ -201,6 +201,44 @@ TEST_F(BorrowCheckerTest, CopiesDieAfterBothLastUses)
              " let n = *r + *q; x = 3; ret n + x; }");
 }
 
+TEST_F(BorrowCheckerTest, NestedReturnSelectsOnlyTheBorrowedField)
+{
+    expectOk("struct Pair { pub a: &i32, pub b: &i32 } struct Box { pub pair: Pair }"
+             " fn id(r: &i32) -> &i32 { ret r; }"
+             " fn select(p: &i32) -> &i32 { let x = 2; let box = Box { pair: Pair { a: p, b: &x } };"
+             " let pair = box.pair; ret id(pair.a); }");
+}
+
+TEST_F(BorrowCheckerTest, ReturningSiblingStillRejectsLocal)
+{
+    expectError("struct Pair { pub a: &i32, pub b: &i32 }"
+                " fn select(p: &i32) -> &i32 { let x = 2; let pair = Pair { a: p, b: &x }; ret pair.b; }",
+        "does not live long enough");
+}
+
+TEST_F(BorrowCheckerTest, OverwriteReplacesOneOriginOnEveryPath)
+{
+    expectOk("let G = 3; struct Pair { pub a: &i32, pub b: &i32 }"
+             " fn select(p: &i32, flag: bool) -> Pair { let x = 2; let mut h = Pair { a: p, b: &x };"
+             " if flag { h.b = p; } else { h.b = &G; } ret h; }");
+}
+
+TEST_F(BorrowCheckerTest, ConditionalFieldOverwriteRetainsLocalOnOtherEdge)
+{
+    expectError("struct Pair { pub a: &i32, pub b: &i32 }"
+                " fn select(p: &i32, flag: bool) -> Pair { let x = 2; let mut h = Pair { a: p, b: &x };"
+                " if flag { h.b = p; } ret h; }",
+        "does not live long enough");
+}
+
+TEST_F(BorrowCheckerTest, ReturningWholeCarrierStillChecksOtherFields)
+{
+    expectError("struct Pair { pub a: &i32, pub b: &i32 }"
+                " fn select(p: &i32) -> Pair { let x = 2; let mut h = Pair { a: &x, b: &x };"
+                " h.b = p; ret h; }",
+        "does not live long enough");
+}
+
 // ── P2 regression: SelfType interning must not drop receiver mutability ───────
 // createSelf was keyed by trait name only, so a trait mixing `&self` and
 // `&mut self` shared ONE SelfType: the `&mut self` method's receiver lost its

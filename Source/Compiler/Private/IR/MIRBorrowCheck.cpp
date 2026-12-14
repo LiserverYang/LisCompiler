@@ -119,6 +119,34 @@ struct LocalState
 };
 
 using Origins = std::set<size_t>;
+// Paths are relative to a carrier. The empty path is a direct reference or
+// an opaque result whose fields cannot be distinguished at this call site.
+using FieldOrigins = std::map<MovePath, Origins>;
+
+void mergeOrigins(FieldOrigins &dest, const FieldOrigins &source, const MovePath &prefix = {})
+{
+    for (const auto &[path, origins] : source)
+    {
+        auto key = prefix;
+        key.insert(key.end(), path.begin(), path.end());
+        dest[key].insert(origins.begin(), origins.end());
+    }
+}
+
+Origins allOrigins(const FieldOrigins &fields)
+{
+    Origins result;
+    for (const auto &[path, origins] : fields)
+        result.insert(origins.begin(), origins.end());
+    return result;
+}
+
+FieldOrigins opaqueOrigins(Origins origins)
+{
+    if (origins.empty())
+        return {};
+    return {{{}, std::move(origins)}};
+}
 constexpr size_t LocalOrigin = SIZE_MAX;
 constexpr size_t UnknownOrigin = SIZE_MAX - 1;
 
@@ -126,7 +154,7 @@ struct State
 {
     std::vector<LocalState> locals;
     // An empty set represents static storage or an absent borrowed payload.
-    std::map<size_t, Origins> origins;
+    std::map<size_t, FieldOrigins> origins;
 };
 
 bool sameState(const State &a, const State &b)
@@ -404,9 +432,10 @@ private:
     void checkAccess(const MIRPlace &place, AccessKind kind);
     void checkAccessRaw(const MIRPlace &target, AccessKind kind, const std::vector<size_t> &exempt, const MIRPlace &diagPlace);
     Origins storageOrigins(const MIRPlace &place, const State &state) const;
-    Origins operandOrigins(const MIROperand &op, const State &state) const;
-    Origins rvalueOrigins(const MIRRValue &value, const State &state) const;
-    void assignOrigins(const MIRPlace &place, Origins origins, State &state) const;
+    FieldOrigins projectedOrigins(const PlaceInfo &info, const State &state) const;
+    FieldOrigins operandOrigins(const MIROperand &op, const State &state) const;
+    FieldOrigins rvalueOrigins(const MIRRValue &value, const State &state) const;
+    void assignOrigins(const MIRPlace &place, FieldOrigins origins, State &state) const;
     void collectCallOrigins(const MIRStmtCall &call, State &state) const;
     const MIRPlace *operandPlace(const MIROperand &op) const;
     /// The name a dangling-return message should print ('ret r' names r, 'ret &x'
@@ -511,7 +540,7 @@ State FunctionChecker::entryState() const
         // the definite-assignment analysis).
         st.locals[i].maybeInit = (loc.isArg || i == 0);
         if (tracksOrigins_ && loc.isArg && carriesReference(loc.type))
-            st.origins[i].insert(i);
+            st.origins[i][{}].insert(i);
     }
     return st;
 }
@@ -545,7 +574,7 @@ State FunctionChecker::joinPredecessors(size_t block) const
     for (size_t p : preds)
     {
         for (const auto &[local, origins] : out_[p].origins)
-            st.origins[local].insert(origins.begin(), origins.end());
+            mergeOrigins(st.origins[local], origins);
         for (size_t i = 0; i < body_.locals.size(); ++i)
         {
             for (const auto &movedPath : out_[p].locals[i].moved)
@@ -2082,10 +2111,32 @@ Origins FunctionChecker::storageOrigins(const MIRPlace &place, const State &stat
     const auto info = describePlace(place);
     if (!info.throughDeref)
         return info.isGlobal ? Origins{} : Origins{LocalOrigin};
+    return allOrigins(projectedOrigins(info, state));
+}
+
+FieldOrigins FunctionChecker::projectedOrigins(const PlaceInfo &info, const State &state) const
+{
+    if (info.isGlobal)
+        return {};
     if (!info.isLocal)
-        return {UnknownOrigin};
+        return opaqueOrigins({UnknownOrigin});
     const auto it = state.origins.find(info.root);
-    return it == state.origins.end() ? Origins{} : it->second;
+    if (it == state.origins.end())
+        return {};
+
+    FieldOrigins result;
+    for (const auto &[path, origins] : it->second)
+    {
+        if (!pathsOverlap(info.path, path))
+            continue;
+        // Strip the selected prefix. Once a dereference is crossed, only
+        // the lifetime of the reference leading to the pointee is known.
+        MovePath suffix;
+        if (!info.throughDeref && path.size() > info.path.size())
+            suffix.assign(path.begin() + info.path.size(), path.end());
+        result[suffix].insert(origins.begin(), origins.end());
+    }
+    return result;
 }
 
 const MIRPlace *FunctionChecker::operandPlace(const MIROperand &op) const
@@ -2097,59 +2148,49 @@ const MIRPlace *FunctionChecker::operandPlace(const MIROperand &op) const
     return nullptr;
 }
 
-Origins FunctionChecker::operandOrigins(const MIROperand &op, const State &state) const
+FieldOrigins FunctionChecker::operandOrigins(const MIROperand &op, const State &state) const
 {
     if (std::holds_alternative<MIRConst>(op))
         return {};
     const auto *place = operandPlace(op);
     if (!place)
-        return {UnknownOrigin};
-    const auto info = describePlace(*place);
-    if (info.isGlobal)
-        return {};
-    if (!info.isLocal)
-        return {UnknownOrigin};
-    const auto it = state.origins.find(info.root);
-    return it == state.origins.end() ? Origins{} : it->second;
+        return opaqueOrigins({UnknownOrigin});
+    return projectedOrigins(describePlace(*place), state);
 }
 
-Origins FunctionChecker::rvalueOrigins(const MIRRValue &value, const State &state) const
+FieldOrigins FunctionChecker::rvalueOrigins(const MIRRValue &value, const State &state) const
 {
     if (const auto *use = std::get_if<MIRRValueUse>(&value))
         return operandOrigins(use->operand, state);
     if (const auto *ref = std::get_if<MIRRValueRef>(&value))
-        return storageOrigins(ref->place, state);
+        return opaqueOrigins(storageOrigins(ref->place, state));
     if (const auto *cast = std::get_if<MIRRValueCast>(&value))
         return operandOrigins(cast->operand, state);
     if (const auto *init = std::get_if<MIRRValueStructInit>(&value))
     {
-        Origins merged;
+        FieldOrigins result;
         for (const auto &[name, field] : init->fields)
-        {
-            if (!carriesReference(typeOfOperand(field)))
-                continue;
-            const auto origins = operandOrigins(field, state);
-            merged.insert(origins.begin(), origins.end());
-        }
-        return merged;
+            if (carriesReference(typeOfOperand(field)))
+                mergeOrigins(result, operandOrigins(field, state), {name});
+        return result;
     }
-    return {UnknownOrigin};
+    return opaqueOrigins({UnknownOrigin});
 }
 
-void FunctionChecker::assignOrigins(const MIRPlace &place, Origins origins, State &state) const
+void FunctionChecker::assignOrigins(const MIRPlace &place, FieldOrigins origins, State &state) const
 {
     const auto info = describePlace(place);
     if (!info.isLocal || info.throughDeref)
         return;
-    if (info.path.empty())
-    {
-        if (origins.empty())
-            state.origins.erase(info.root);
-        else
-            state.origins[info.root] = std::move(origins);
-    }
-    else if (!origins.empty())
-        state.origins[info.root].insert(origins.begin(), origins.end());
+    auto &fields = state.origins[info.root];
+    // A definite write replaces precisely this subtree, including when the
+    // new value is static. A dynamic index can only add possibilities.
+    if (std::find(info.path.begin(), info.path.end(), "[*]") == info.path.end())
+        std::erase_if(fields, [&](const auto &entry)
+            { return entry.first.size() >= info.path.size() && std::equal(info.path.begin(), info.path.end(), entry.first.begin()); });
+    mergeOrigins(fields, origins, info.path);
+    if (fields.empty())
+        state.origins.erase(info.root);
 }
 
 void FunctionChecker::collectCallOrigins(const MIRStmtCall &call, State &state) const
@@ -2168,11 +2209,11 @@ void FunctionChecker::collectCallOrigins(const MIRStmtCall &call, State &state) 
                 origins = storageOrigins(*pointer, state);
         }
         else if (const auto arg = provenanceArgOf(call); arg >= 0 && static_cast<size_t>(arg) < call.args.size())
-            origins = operandOrigins(call.args[arg], state);
+            origins = allOrigins(operandOrigins(call.args[arg], state));
         else if (!call.isIndirect && functions_.contains(call.funcName))
             origins.clear(); // This declaration can return only static storage or an empty carrier.
     }
-    assignOrigins(*call.dest, std::move(origins), state);
+    assignOrigins(*call.dest, opaqueOrigins(std::move(origins)), state);
 }
 
 std::string FunctionChecker::returnedName(const MIROperand &op) const
@@ -2196,7 +2237,7 @@ void FunctionChecker::checkReturnedValue(const MIROperand &operand, const State 
     const auto *place = operandPlace(operand);
     if (!place)
         return;
-    const auto origins = operandOrigins(operand, state);
+    const auto origins = allOrigins(operandOrigins(operand, state));
     if (origins.contains(LocalOrigin))
     {
         logAt(*place, "cannot return '" + returnedName(operand) + "': its reference does not live long enough (it points into this function's stack frame)", E_BorrowDoesNotLiveLongEnough);
