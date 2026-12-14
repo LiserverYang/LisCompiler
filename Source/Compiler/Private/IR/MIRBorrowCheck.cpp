@@ -230,6 +230,32 @@ bool sameRoot(const PlaceInfo &a, const PlaceInfo &b)
     return a.root == b.root;
 }
 
+// Move analysis stops at the first dereference. Reborrows instead freeze
+// the complete projected location, including each intermediate dereference.
+bool borrowPathsOverlap(const MIRPlace &a, const MIRPlace &b)
+{
+    for (size_t i = 0; i < std::min(a.projections.size(), b.projections.size()); ++i)
+    {
+        const auto &x = a.projections[i];
+        const auto &y = b.projections[i];
+        if (x.kind != y.kind)
+            return false;
+        if (x.kind == ProjectionKind::Field && x.field != y.field)
+            return false;
+        if (x.kind == ProjectionKind::Index && x.hasConstIndex && y.hasConstIndex && x.constIndex != y.constIndex)
+            return false;
+    }
+    return true;
+}
+
+// Only the first dereference is consumed by substituting its referent.
+MIRPlace projectReferent(MIRPlace target, const MIRPlace &access, size_t deref)
+{
+    target.projections.insert(target.projections.end(), access.projections.begin() + deref + 1, access.projections.end());
+    target.type = access.type;
+    return target;
+}
+
 /// The type a projection chain denotes, starting from the base local's type.
 /// Returns null as soon as the chain leaves the type information MIR carries.
 std::shared_ptr<Type> typeAfter(const std::shared_ptr<Type> &base, const MIRPlace &place, size_t upTo)
@@ -422,8 +448,6 @@ private:
     void computeLiveness();
     /// Add a record; returns its id.
     size_t addBorrow(const MIRPlace &place, size_t holder, size_t parent, bool isMut, bool twoPhase);
-    /// A place denoting a whole local (no projections).
-    MIRPlace placeOfLocal(size_t index) const;
     /// The pointer local and its parents (the borrows an access THROUGH the
     /// reference is exempt from: they are what grants the access).
     std::vector<size_t> exemptionChain(size_t holder) const;
@@ -1329,8 +1353,8 @@ void FunctionChecker::collectCallResultBorrow(size_t blockIndex, size_t stmtInde
 
     // What the result borrows. The argument is normally a reference temporary
     // (`_11 = &v`) whose resolved target names `v`; a projected argument
-    // (`holder.r`) is its own place. A reference PARAMETER (`self`) is left
-    // alone: borrowing the local would block every write to `self`.
+    // (`holder.r`) is its own place. For an incoming reference with no local
+    // creator, use the parameter's pointee as a symbolic target.
     MIRPlace target;
     bool haveTarget = false;
     const PlaceInfo argInfo = describePlace(*argPlace);
@@ -1348,6 +1372,16 @@ void FunctionChecker::collectCallResultBorrow(size_t blockIndex, size_t stmtInde
             target = borrows_[held->second].place; // a reference that came from elsewhere
             haveTarget = true;
         }
+        else if (body_.locals[argInfo.root].isArg)
+        {
+            if (auto ref = std::dynamic_pointer_cast<ReferenceType>(argPlace->type))
+            {
+                target = *argPlace;
+                target.projections.push_back(Projection{.kind = ProjectionKind::Deref});
+                target.type = ref->getBaseType();
+                haveTarget = true;
+            }
+        }
     }
     else if (!argInfo.throughDeref)
     {
@@ -1357,27 +1391,9 @@ void FunctionChecker::collectCallResultBorrow(size_t blockIndex, size_t stmtInde
     if (!haveTarget)
         return;
 
-    // The checker compares places down to the FIRST Deref only (PlaceInfo::path);
-    // everything below one collapses to "the whole pointee", so a long-lived
-    // borrow of `(*self).links` would block a write to `(*self).freeHead`. Those
-    // borrows therefore stay statement-local, exactly as they were before this
-    // rule -- the stdlib's `self.field.at(i)` receivers are the case.
-    if (describePlace(target).throughDeref)
-        return;
-
     const std::vector<size_t> ids{addBorrow(target, dest.root, SIZE_MAX, carriedReferenceIsMut(destType), /*twoPhase=*/false)};
     borrowSites_[{blockIndex, stmtIndex}] = ids;
     holderBorrow_[dest.root] = ids.back();
-}
-
-MIRPlace FunctionChecker::placeOfLocal(size_t index) const
-{
-    MIRPlace place;
-    place.base = PlaceBase::Local;
-    place.index = index;
-    place.name = body_.locals[index].name;
-    place.type = body_.locals[index].type;
-    return place;
 }
 
 std::vector<size_t> FunctionChecker::exemptionChain(size_t holder) const
@@ -1584,21 +1600,10 @@ void FunctionChecker::collectBorrowSites()
                 // '&mut *r' has two halves: the POINTER is frozen (a second
                 // reborrow while this one lives is a conflict) and the REFERENT is
                 // what the new reference borrows.
-                ids.push_back(addBorrow(placeOfLocal(rinfo.root), dest.root, SIZE_MAX, ref->isMut, twoPhase));
-                if (const MIRPlace *target = referentOf(rinfo.root))
+                ids.push_back(addBorrow(ref->place, dest.root, SIZE_MAX, ref->isMut, twoPhase));
+                if (const MIRPlace *target = referentOf(rinfo.root); target && rinfo.path.empty())
                 {
-                    MIRPlace resolved = *target;
-                    bool seenDeref = false;
-                    for (const Projection &p : ref->place.projections)
-                    {
-                        if (p.kind == ProjectionKind::Deref)
-                        {
-                            seenDeref = true;
-                            continue;
-                        }
-                        if (seenDeref)
-                            resolved.projections.push_back(p);
-                    }
+                    MIRPlace resolved = projectReferent(*target, ref->place, rinfo.derefAt);
                     ids.push_back(addBorrow(resolved, dest.root, rinfo.root, ref->isMut, twoPhase));
                     parentOfHolder_[dest.root] = rinfo.root;
                     refTarget = resolved;
@@ -1861,7 +1866,7 @@ void FunctionChecker::checkAccessRaw(const MIRPlace &target, AccessKind kind, co
     {
         const BorrowRecord &b = borrows_[entry.first];
         const PlaceInfo binfo = describePlace(b.place);
-        if (!sameRoot(binfo, tinfo) || !pathsOverlap(binfo.path, tinfo.path))
+        if (!sameRoot(binfo, tinfo) || !borrowPathsOverlap(b.place, target))
             continue;
         // Using a reference is GRANTED by the borrows that produced it: they are
         // what makes the access legal in the first place.
@@ -1949,50 +1954,20 @@ void FunctionChecker::checkAccess(const MIRPlace &place, AccessKind kind)
                 return;
             }
         }
-        // Taking a reference THROUGH a reference READS the pointer first — and
-        // HIR reports that read before the borrow itself, which is where
-        // "cannot read 'r' because it is borrowed as mutable" comes from.
-        if (kind == AccessKind::BorrowMut || kind == AccessKind::BorrowShared)
+        // A reborrow freezes this projection of the parent pointer. Check
+        // both that path and any known referent, exempting the granting loan
+        // only when going through the pointer that holds it.
+        const bool borrowing = kind == AccessKind::BorrowMut || kind == AccessKind::BorrowShared;
+        if (borrowing)
+            checkAccessRaw(place, AccessKind::Read, {}, place);
+        checkAccessRaw(place, kind, {}, place);
+        if (const MIRPlace *target = referentOf(info.root); target && info.path.empty())
         {
-            checkAccessRaw(placeOfLocal(info.root), AccessKind::Read, {}, place);
-            if (const MIRPlace *readTarget = referentOf(info.root))
-            {
-                MIRPlace resolvedRead = *readTarget;
-                bool seenReadDeref = false;
-                for (const Projection &p : place.projections)
-                {
-                    if (p.kind == ProjectionKind::Deref)
-                    {
-                        seenReadDeref = true;
-                        continue;
-                    }
-                    if (seenReadDeref)
-                        resolvedRead.projections.push_back(p);
-                }
-                checkAccessRaw(resolvedRead, AccessKind::Read, exemptionChain(info.root), place);
-            }
-        }
-        // Going through '*r' USES r: writing through it, moving out of it or
-        // reborrowing it must find the pointer free ...
-        if (kind != AccessKind::Read)
-            checkAccessRaw(placeOfLocal(info.root), kind, {}, place);
-        // ... and the access lands on the REFERENT, exempt from this reference's
-        // own derivation chain.
-        if (const MIRPlace *target = referentOf(info.root))
-        {
-            MIRPlace resolved = *target;
-            bool seenDeref = false;
-            for (const Projection &p : place.projections)
-            {
-                if (p.kind == ProjectionKind::Deref)
-                {
-                    seenDeref = true;
-                    continue;
-                }
-                if (seenDeref)
-                    resolved.projections.push_back(p);
-            }
-            checkAccessRaw(resolved, kind, exemptionChain(info.root), place);
+            const auto resolved = projectReferent(*target, place, info.derefAt);
+            const auto exempt = exemptionChain(info.root);
+            if (borrowing)
+                checkAccessRaw(resolved, AccessKind::Read, exempt, place);
+            checkAccessRaw(resolved, kind, exempt, place);
         }
         return;
     }

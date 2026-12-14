@@ -279,6 +279,46 @@ TEST_F(BorrowCheckerTest, ReferenceToReferenceKeepsInnerLoan)
     expectError("fn f() -> i32 { let mut x = 1; let p = &x; let q = &p; x = 2; ret **q; }", "E4003");
 }
 
+TEST_F(BorrowCheckerTest, ReborrowThroughParameterAllowsSiblingWrite)
+{
+    expectOk("struct H { pub a: i32, pub b: i32 }"
+             " fn f(h: &mut H) -> i32 { let r = &h.a; h.b = 2; ret *r; }");
+}
+
+TEST_F(BorrowCheckerTest, DisjointMutableReborrowsThroughLocal)
+{
+    expectOk("struct H { pub a: i32, pub b: i32 }"
+             " fn f() -> i32 { let mut h = H { a: 1, b: 2 }; let p = &mut h;"
+             " let a = &mut p.a; let b = &mut p.b; *a = 3; *b = 4; ret h.a + h.b; }");
+}
+
+TEST_F(BorrowCheckerTest, CallResultFreezesOnlySelectedNestedProjection)
+{
+    expectOk("struct H { pub a: i32, pub b: i32 } struct W { pub h: &mut H }"
+             " fn id(x: &i32) -> &i32 { ret x; }"
+             " fn f(w: &mut W) -> i32 { let r = id(&w.h.a); w.h.b = 2; ret *r; }");
+    expectError("struct H { pub a: i32, pub b: i32 } struct W { pub h: &mut H }"
+                " fn id(x: &i32) -> &i32 { ret x; }"
+                " fn f(w: &mut W) -> i32 { let r = id(&w.h.a); w.h.a = 2; ret *r; }",
+        "E4003");
+}
+
+TEST_F(BorrowCheckerTest, MutableReborrowBlocksParentRead)
+{
+    expectError("struct H { pub a: i32 } fn f(h: &mut H) -> i32 { let r = &mut h.a;"
+                " let old = h.a; *r = 3; ret old; }",
+        "E4002");
+}
+
+TEST_F(BorrowCheckerTest, ReturnedReferenceKeepsParameterBorrowed)
+{
+    expectError("struct H { pub n: i32 } fn get(x: &H) -> &i32 { ret &x.n; }"
+                " fn f(h: &mut H) -> i32 { let r = get(h); h.n = 4; ret *r; }",
+        "E4003");
+    expectOk("struct H { pub n: i32 } fn get(x: &H) -> &i32 { ret &x.n; }"
+             " fn f(h: &mut H) -> i32 { let r = get(h); let old = *r; h.n = 4; ret old; }");
+}
+
 // ── P2 regression: SelfType interning must not drop receiver mutability ───────
 // createSelf was keyed by trait name only, so a trait mixing `&self` and
 // `&mut self` shared ONE SelfType: the `&mut self` method's receiver lost its
