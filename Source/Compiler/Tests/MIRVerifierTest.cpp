@@ -1,4 +1,5 @@
 #include "IR/MIRVerifier.hpp"
+#include "IR/MIRDeepCopy.hpp"
 #include "RuntimeTestFixture.hpp"
 
 #include <stdexcept>
@@ -30,6 +31,32 @@ void expectInvalidConcreteMIR(const MIRProgram &program, std::string_view messag
     }
 }
 } // namespace
+
+TEST(MIRDeepCopyTest, PreservesMetadataAndIsolatesMutableNodes)
+{
+    auto program = programWithEmptyMain();
+    program.globals.push_back(MIRGlobal{.name = "port", .volatileSym = "device"});
+    auto &statements = program.functions.front()->body.blocks.front().stmts;
+    statements.emplace_back(MIRStmtAssign{
+        .lhs = MIRPlace{.base = PlaceBase::Local,
+            .index = 1,
+            .projections = {{.kind = ProjectionKind::Index, .localIndex = 2, .hasConstIndex = true, .constIndex = 3}},
+            .pos = {.line = 5},
+            .length = 7},
+        .isDeclaration = true});
+
+    auto cloned = mir::deep_copy::copy_program(program);
+    EXPECT_EQ(cloned.globals.front().volatileSym, "device");
+    auto &write = std::get<MIRStmtAssign>(cloned.functions.front()->body.blocks.front().stmts.front());
+    EXPECT_TRUE(write.isDeclaration);
+    EXPECT_EQ(write.lhs.pos.line, 5u);
+    EXPECT_EQ(write.lhs.length, 7u);
+    ASSERT_EQ(write.lhs.projections.size(), 1u);
+    EXPECT_TRUE(write.lhs.projections.front().hasConstIndex);
+    EXPECT_EQ(write.lhs.projections.front().constIndex, 3);
+    write.lhs.projections.clear();
+    EXPECT_EQ(std::get<MIRStmtAssign>(statements.front()).lhs.projections.size(), 1u);
+}
 
 TEST(MIRVerifierTest, RejectsInvalidControlFlowAndLocals)
 {
@@ -134,6 +161,32 @@ TEST(MIRVerifierTest, ChecksReturnValuesAndImplicitReturnSlot)
 class MIRPipelineTest : public RuntimeTest, public ::testing::WithParamInterface<unsigned>
 {
 };
+
+TEST_P(MIRPipelineTest, GenericCallbackPreservesIndirectCallsAcrossInstances)
+{
+    emitOptLevel_ = GetParam();
+    expectRun(R"lis(
+        fn inc(x: i32) -> i32 { ret x + 1; }
+        fn invert(x: bool) -> bool { ret !x; }
+        fn apply<T>(f: fn(T) -> T, x: T) -> T { ret f(x); }
+        fn main() -> i32 {
+            if apply<bool>(invert, true) { ret 1; }
+            ret apply<i32>(inc, 41) - 42;
+        }
+    )lis",
+        0);
+}
+
+TEST_P(MIRPipelineTest, GenericFunctionPreservesExternalLinkName)
+{
+    emitOptLevel_ = GetParam();
+    expectRunFfi(R"lis(
+        #[link_name = "abs"] extern "C" fn cAbs(x: i32) -> i32;
+        fn magnitude<T>(x: T, n: i32) -> i32 { ret cAbs(n); }
+        fn main() -> i32 { ret magnitude(true, -42); }
+    )lis",
+        42);
+}
 
 TEST_P(MIRPipelineTest, CrossModuleInstantiationPreservesOwnershipOnBothResultPaths)
 {
