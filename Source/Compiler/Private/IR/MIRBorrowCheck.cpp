@@ -306,15 +306,12 @@ private:
     std::unordered_set<size_t> callArgLocals_;
     /// Live locals after each statement (per block), for the borrow kill rule.
     std::vector<std::vector<std::vector<char>>> liveAfter_;
-    std::vector<std::vector<char>> liveOut_;
+    std::vector<std::vector<char>> liveIn_, liveOut_;
 
-    /// The active-borrow set the transfer is currently working on: borrow id ->
-    /// the local that CURRENTLY carries the reference value. MIR materializes
-    /// '&x' into a temp and then copies the reference into the real binding
-    /// ('_5 = &x; r = copy _5;'), so the borrow has to follow the copies —
-    /// otherwise its live range ends at the copy and a write to x right after
-    /// 'let r = &x' looks legal.
-    std::map<size_t, size_t> *activeNow_ = nullptr;
+    // A shared loan can have several live copies, including different holders
+    // on different incoming edges. Join the pairs, not just the loan IDs.
+    using ActiveBorrows = std::set<std::pair<size_t, size_t>>;
+    ActiveBorrows *activeNow_ = nullptr;
     /// The state AFTER a block's statements. A successor joins its
     /// predecessors' OUT states — joining their IN states would lose every
     /// definition the predecessor block itself performed.
@@ -329,7 +326,7 @@ private:
     /// has not visited yet contributes nothing instead of 'uninitialized'.
     State topState() const;
     State joinPredecessors(size_t block) const;
-    State transfer(size_t blockIndex, const MIRBasicBlock &block, const State &in, bool report, std::map<size_t, size_t> *active);
+    State transfer(size_t blockIndex, const MIRBasicBlock &block, const State &in, bool report, ActiveBorrows *active);
 
     void transferStmt(const MIRStatement &stmt, State &st, bool report);
     void transferTerm(const MIRTerminator &term, State &st, bool report);
@@ -423,7 +420,7 @@ private:
     /// Insert the borrows a statement creates, move them onto the destination of
     /// a reference copy, and drop the ones whose current holder is dead (or
     /// overwritten) — the transfer function of the borrow-set analysis.
-    void settleBorrows(size_t blockIndex, size_t stmtIndex, const MIRStatement &stmt, std::map<size_t, size_t> &active);
+    void settleBorrows(size_t blockIndex, size_t stmtIndex, const MIRStatement &stmt, ActiveBorrows &active);
     /// The whole local a statement copies/moves its value FROM (SIZE_MAX when the
     /// statement is not a plain reference copy).
     size_t copySourceOf(const MIRStatement &stmt) const;
@@ -622,17 +619,20 @@ void FunctionChecker::run()
     // Which borrows are active at a point: created on a path reaching it and
     // still live (the holder's live range). The join takes the UNION — "may be
     // active" is what a conflict check needs.
-    std::vector<std::map<size_t, size_t>> borrowIn(blockCount), borrowOut(blockCount);
+    std::vector<ActiveBorrows> borrowIn(blockCount), borrowOut(blockCount);
     bool changedBorrows = true;
     while (changedBorrows)
     {
         changedBorrows = false;
         for (size_t b = 0; b < blockCount; ++b)
         {
-            std::map<size_t, size_t> next;
+            ActiveBorrows next;
             for (size_t p : preds_[b])
                 next.insert(borrowOut[p].begin(), borrowOut[p].end());
-            std::map<size_t, size_t> nextOut = next;
+            // A loan needed on a sibling edge is not live on this one.
+            std::erase_if(next, [&](const auto &loan)
+                { return !liveIn_[b][loan.second]; });
+            ActiveBorrows nextOut = next;
             State scratch = in_[b];
             transfer(b, body_.blocks[b], scratch, /*report=*/false, &nextOut);
             if (next != borrowIn[b] || nextOut != borrowOut[b])
@@ -649,16 +649,16 @@ void FunctionChecker::run()
     for (size_t b = 0; b < blockCount; ++b)
     {
         State st = in_[b];
-        std::map<size_t, size_t> active = borrowIn[b];
+        ActiveBorrows active = borrowIn[b];
         transfer(b, body_.blocks[b], st, /*report=*/true, &active);
     }
     reporting_ = false;
 }
 
-State FunctionChecker::transfer(size_t blockIndex, const MIRBasicBlock &block, const State &in, bool report, std::map<size_t, size_t> *active)
+State FunctionChecker::transfer(size_t blockIndex, const MIRBasicBlock &block, const State &in, bool report, ActiveBorrows *active)
 {
     State st = in;
-    std::map<size_t, size_t> *saved = activeNow_;
+    ActiveBorrows *saved = activeNow_;
     activeNow_ = active;
 
     for (size_t i = 0; i < block.stmts.size(); ++i)
@@ -1364,6 +1364,8 @@ std::vector<size_t> FunctionChecker::exemptionChain(size_t holder) const
     size_t cur = holder;
     while (true)
     {
+        if (std::find(chain.begin(), chain.end(), cur) != chain.end())
+            break;
         chain.push_back(cur);
         auto it = parentOfHolder_.find(cur);
         if (it == parentOfHolder_.end() || it->second == SIZE_MAX || it->second == cur)
@@ -1771,44 +1773,32 @@ void FunctionChecker::computeLiveness()
     std::vector<std::vector<char>> use(blockCount, std::vector<char>(localCount, 0));
     std::vector<std::vector<char>> def(blockCount, std::vector<char>(localCount, 0));
 
-    // Upward-exposed uses per block: walk the block BACKWARDS and record a read
-    // only when no later statement in the block already defined the local.
+    // Walk backwards: a read before a later definition still uses the incoming
+    // value. For a read-modify-write the read is also before its own write.
     for (size_t b = 0; b < blockCount; ++b)
     {
         const MIRBasicBlock &block = body_.blocks[b];
-        std::vector<char> r(localCount, 0), w(localCount, 0);
-
-        collectTermAccess(block.terminator, r, w);
-        for (size_t l = 0; l < localCount; ++l)
+        std::vector<char> r, w;
+        auto update = [&]()
         {
-            if (r[l] && !def[b][l])
-                use[b][l] = 1;
-            if (w[l])
+            for (size_t l = 0; l < localCount; ++l)
             {
-                def[b][l] = 1;
-                use[b][l] = 0;
+                use[b][l] = r[l] || (use[b][l] && !w[l]);
+                def[b][l] |= w[l];
             }
-        }
-
+        };
+        collectTermAccess(block.terminator, r, w);
+        update();
         for (size_t i = block.stmts.size(); i-- > 0;)
         {
             collectStmtAccess(block.stmts[i], r, w);
-            for (size_t l = 0; l < localCount; ++l)
-            {
-                if (r[l] && !def[b][l])
-                    use[b][l] = 1;
-                if (w[l])
-                {
-                    def[b][l] = 1;
-                    use[b][l] = 0;
-                }
-            }
+            update();
         }
     }
 
     // Backward fixpoint: liveOut = union of the successors' liveIn; a definition
     // kills, an upward-exposed use generates.
-    std::vector<std::vector<char>> liveIn(blockCount, std::vector<char>(localCount, 0));
+    liveIn_.assign(blockCount, std::vector<char>(localCount, 0));
     bool changed = true;
     while (changed)
     {
@@ -1818,15 +1808,15 @@ void FunctionChecker::computeLiveness()
             std::vector<char> newOut(localCount, 0);
             for (size_t s : successorsOf(b))
                 for (size_t l = 0; l < localCount; ++l)
-                    if (liveIn[s][l])
+                    if (liveIn_[s][l])
                         newOut[l] = 1;
             std::vector<char> newIn = use[b];
             for (size_t l = 0; l < localCount; ++l)
                 if (newOut[l] && !def[b][l])
                     newIn[l] = 1;
-            if (newIn != liveIn[b] || newOut != liveOut_[b])
+            if (newIn != liveIn_[b] || newOut != liveOut_[b])
             {
-                liveIn[b] = std::move(newIn);
+                liveIn_[b] = std::move(newIn);
                 liveOut_[b] = std::move(newOut);
                 changed = true;
             }
@@ -1839,6 +1829,10 @@ void FunctionChecker::computeLiveness()
         const MIRBasicBlock &block = body_.blocks[b];
         liveAfter_[b].assign(block.stmts.size(), std::vector<char>(localCount, 0));
         std::vector<char> cur = liveOut_[b];
+        std::vector<char> termReads, termWrites;
+        collectTermAccess(block.terminator, termReads, termWrites);
+        for (size_t l = 0; l < localCount; ++l)
+            cur[l] = termReads[l] || (cur[l] && !termWrites[l]);
         for (size_t i = block.stmts.size(); i-- > 0;)
         {
             liveAfter_[b][i] = cur;
@@ -2031,7 +2025,7 @@ size_t FunctionChecker::copySourceOf(const MIRStatement &stmt) const
     return info.root;
 }
 
-void FunctionChecker::settleBorrows(size_t blockIndex, size_t stmtIndex, const MIRStatement &stmt, std::map<size_t, size_t> &active)
+void FunctionChecker::settleBorrows(size_t blockIndex, size_t stmtIndex, const MIRStatement &stmt, ActiveBorrows &active)
 {
     auto site = borrowSites_.find({blockIndex, stmtIndex});
     const bool creates = (site != borrowSites_.end());
@@ -2039,72 +2033,28 @@ void FunctionChecker::settleBorrows(size_t blockIndex, size_t stmtIndex, const M
     const size_t redefined = wholeLocalDefinedBy(stmt);
     const size_t copySource = copySourceOf(stmt);
 
-    // 1. Overwriting a local drops the borrow THAT local was carrying.
-    if (redefined != SIZE_MAX && redefined != copySource)
-        for (auto it = active.begin(); it != active.end();)
-        {
-            if (it->second == redefined)
-                it = active.erase(it);
-            else
-                ++it;
-        }
+    ActiveBorrows next;
+    std::vector<size_t> sources;
+    const auto destType = redefined != SIZE_MAX ? body_.locals[redefined].type : nullptr;
+    if (copySource == SIZE_MAX && carriesReference(destType))
+        sourceLocalsOf(stmt, sources);
 
-    // 2. A reference COPY carries the borrow along: '_5 = &x; r = copy _5;'
-    //    means r holds the borrow now, so its live range follows r.
-    if (copySource != SIZE_MAX && redefined != SIZE_MAX)
-        for (auto &entry : active)
-            if (entry.second == copySource)
-                entry.second = redefined;
-
-    // 2b. A CARRIER assignment moves the borrow into the value that now holds a
-    //     reference TO THE SAME PLACE: `__it = call iter(__src)` returns a
-    //     VecIter whose `src: &Vec<T>` field points at the Vec __src borrowed, so
-    //     the borrow must live as long as the iterator does. This is what lets
-    //     the `for` desugar drop its `__hold` pin: without it the borrow would end
-    //     at the call and the loop body could mutate the collection the iterator
-    //     points into. Matching on the POINTEE (not just "the destination holds
-    //     some reference") is what keeps this precise — the coarse version
-    //     regressed five cases. The second test covers the BY-VALUE carrier:
-    //     `let o = m.get_ref(&k); let r = o.unwrap();` moves an `Option<&V>`
-    //     into `unwrap` and gets the `&V` back, so the reference that flows
-    //     from the source into the destination is the same one — the pointee
-    //     matches even though the borrowed PLACE is the container.
-    if (redefined != SIZE_MAX && redefined != copySource)
+    for (const auto &[id, holder] : active)
     {
-        const std::shared_ptr<Type> destType =
-            redefined < body_.locals.size() ? body_.locals[redefined].type : nullptr;
-        if (destType && carriesReference(destType))
-        {
-            std::vector<size_t> sources;
-            sourceLocalsOf(stmt, sources);
-            for (auto &entry : active)
-            {
-                if (entry.second == redefined)
-                    continue;
-                if (std::find(sources.begin(), sources.end(), entry.second) == sources.end())
-                    continue;
-                if (carriesReferenceTo(destType, borrows_[entry.first].place.type) || referencesFlowInto(destType, body_.locals[entry.second].type))
-                    entry.second = redefined;
-            }
-        }
+        // A copy does not end the source's lifetime. A move, on the other
+        // hand, has no further legal reads and naturally dies by liveness.
+        if (holder != redefined && live[holder])
+            next.emplace(id, holder);
+        if (redefined == SIZE_MAX || !live[redefined])
+            continue;
+        if (holder == copySource || (std::find(sources.begin(), sources.end(), holder) != sources.end() && (carriesReferenceTo(destType, borrows_[id].place.type) || referencesFlowInto(destType, body_.locals[holder].type))))
+            next.emplace(id, redefined);
     }
-
-    // 3. A borrow whose current holder is dead afterwards is over.
-    for (auto it = active.begin(); it != active.end();)
-    {
-        const size_t holder = it->second;
-        if (holder >= live.size() || !live[holder])
-            it = active.erase(it);
-        else
-            ++it;
-    }
-
-    // 4. A reference value created here becomes active AFTER this statement.
     if (creates)
         for (size_t id : site->second)
-        {
-            active[id] = borrows_[id].holder;
-        }
+            if (live[borrows_[id].holder])
+                next.emplace(id, borrows_[id].holder);
+    active.swap(next);
 }
 
 // ─── dangling returns (E4007) ───────────────────────────────────────────────

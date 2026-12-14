@@ -170,6 +170,37 @@ protected:
     }
 };
 
+TEST_F(BorrowCheckerTest, CopyDoesNotEndOriginalBorrow)
+{
+    expectError("fn f() -> i32 { let mut x = 1; let r = &x; let q = r; x = 2; ret *r; }", "E4003");
+}
+
+TEST_F(BorrowCheckerTest, ReassigningCopyKeepsOriginalLive)
+{
+    expectError("fn f() -> i32 { let mut x = 1; let y = 0; let r = &x; let mut q = r;"
+                " q = &y; x = 2; ret *r + *q; }",
+        "E4003");
+}
+
+TEST_F(BorrowCheckerTest, IncomingReferenceUsedBeforeBranchRedefinition)
+{
+    expectError("fn f(b: bool) -> i32 { let mut x = 1; let y = 2; let mut r = &x; x = 2;"
+                " if b { let n = *r; r = &y; ret n; } ret 0; }",
+        "E4003");
+}
+
+TEST_F(BorrowCheckerTest, LoanIsDeadOnSiblingEdge)
+{
+    expectOk("fn f(b: bool) -> i32 { let mut x = 1; let r = &x;"
+             " if b { ret *r; } else { x = 3; ret x; } }");
+}
+
+TEST_F(BorrowCheckerTest, CopiesDieAfterBothLastUses)
+{
+    expectOk("fn f() -> i32 { let mut x = 1; let r = &x; let q = r;"
+             " let n = *r + *q; x = 3; ret n + x; }");
+}
+
 // ── P2 regression: SelfType interning must not drop receiver mutability ───────
 // createSelf was keyed by trait name only, so a trait mixing `&self` and
 // `&mut self` shared ONE SelfType: the `&mut self` method's receiver lost its
