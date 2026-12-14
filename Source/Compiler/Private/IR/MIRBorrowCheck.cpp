@@ -491,9 +491,9 @@ private:
     /// borrowed). A destination that merely holds SOME reference does not carry
     /// THIS borrow — matching on the pointee is what keeps it from being
     /// over-eager (an earlier 'carries any reference' version regressed 5 cases).
-    bool carriesReferenceTo(const std::shared_ptr<Type> &ty, const std::shared_ptr<Type> &pointee, int depth = 0) const;
+    bool carriesReferenceTo(const std::shared_ptr<Type> &ty, const std::shared_ptr<Type> &pointee) const;
     /// ... and does it carry a reference at all? A cheap pre-filter for the above.
-    bool carriesReference(const std::shared_ptr<Type> &ty, int depth = 0) const;
+    bool carriesReference(const std::shared_ptr<Type> &ty) const;
 
     // ── the borrow a CALL RESULT holds ──────────────────────────────────────
     /// The type of an operand: a constant's, a whole local's, or the type a
@@ -507,10 +507,7 @@ private:
     int provenanceParameter(const std::vector<std::shared_ptr<Type>> &params, bool hasReceiver) const;
     /// The mutability of the reference a value CARRIES: `Option<&mut V>` is a
     /// MUTABLE borrow even though the outer type is an enum, not a reference.
-    bool carriedReferenceIsMut(const std::shared_ptr<Type> &ty, int depth = 0) const;
-    /// The pointee of the first reference a VALUE carries: `&V` -> V,
-    /// `Option<&V>` -> V, `VecIter<T>` -> Vec<T>. Null when it carries none.
-    std::shared_ptr<Type> carriedPointee(const std::shared_ptr<Type> &ty, int depth = 0) const;
+    bool carriedReferenceIsMut(const std::shared_ptr<Type> &ty) const;
     /// Does the reference carried by `src` flow into `dst`? A by-value carrier
     /// MOVES the borrow (`o: Option<&V>` moved into `unwrap(): &V`), so the
     /// holder has to follow or the borrow ends at the move.
@@ -1214,36 +1211,44 @@ size_t FunctionChecker::addBorrow(const MIRPlace &place, size_t holder, size_t p
     return borrows_.size() - 1;
 }
 
-bool FunctionChecker::carriesReference(const std::shared_ptr<Type> &ty, int depth) const
+// Inspect by-value fields (including enum payload slots), stopping at each
+// pointer. A depth cutoff would silently allow a deeply nested loan to escape.
+// Visit a shared type node once even in a diamond-shaped aggregate.
+template <class Predicate>
+bool anyComponent(const std::shared_ptr<Type> &type, Predicate matches)
 {
-    if (!ty || depth > 4)
-        return false;
-    if (isReferenceType(ty))
-        return true;
-    auto ct = std::dynamic_pointer_cast<CustomType>(ty);
-    if (!ct)
-        return false;
-    for (const auto &f : ct->getFields())
-        if (carriesReference(f.type, depth + 1))
+    if (!type || type->getKind() != Type::Kind::Custom)
+        return matches(type);
+    std::unordered_set<const Type *> seen;
+    std::vector<std::shared_ptr<Type>> pending{type};
+    while (!pending.empty())
+    {
+        auto current = std::move(pending.back());
+        pending.pop_back();
+        if (!current || !seen.insert(current.get()).second)
+            continue;
+        if (auto custom = std::dynamic_pointer_cast<CustomType>(current))
+        {
+            for (const auto &field : custom->getFields())
+                pending.push_back(field.type);
+        }
+        else if (matches(current))
             return true;
+    }
     return false;
 }
 
-bool FunctionChecker::carriesReferenceTo(const std::shared_ptr<Type> &ty,
-    const std::shared_ptr<Type> &pointee,
-    int depth) const
+bool FunctionChecker::carriesReference(const std::shared_ptr<Type> &ty) const
 {
-    if (!ty || !pointee || depth > 4)
-        return false;
-    if (auto ref = std::dynamic_pointer_cast<ReferenceType>(ty))
-        return ref->getBaseType() && ref->getBaseType()->equals(pointee);
-    auto ct = std::dynamic_pointer_cast<CustomType>(ty);
-    if (!ct)
-        return false;
-    for (const auto &f : ct->getFields())
-        if (carriesReferenceTo(f.type, pointee, depth + 1))
-            return true;
-    return false;
+    return anyComponent(ty, isReferenceType);
+}
+
+bool FunctionChecker::carriesReferenceTo(const std::shared_ptr<Type> &ty, const std::shared_ptr<Type> &pointee) const
+{
+    return pointee && anyComponent(ty, [&](const auto &component)
+               {
+            const auto ref = std::dynamic_pointer_cast<ReferenceType>(component);
+            return ref && ref->getBaseType() && ref->getBaseType()->equals(pointee); });
 }
 
 // ─── the borrow a CALL RESULT holds ─────────────────────────────────────────
@@ -1300,41 +1305,20 @@ int FunctionChecker::provenanceParameter(const std::vector<std::shared_ptr<Type>
     return onlyRef;
 }
 
-bool FunctionChecker::carriedReferenceIsMut(const std::shared_ptr<Type> &ty, int depth) const
+bool FunctionChecker::carriedReferenceIsMut(const std::shared_ptr<Type> &ty) const
 {
-    if (!ty || depth > 4)
-        return false;
-    if (auto ref = std::dynamic_pointer_cast<ReferenceType>(ty))
-        return ref->isMutableRef();
-    auto ct = std::dynamic_pointer_cast<CustomType>(ty);
-    if (!ct)
-        return false;
-    for (const auto &field : ct->getFields())
-        if (carriesReference(field.type, depth + 1))
-            return carriedReferenceIsMut(field.type, depth + 1);
-    return false;
-}
-
-std::shared_ptr<Type> FunctionChecker::carriedPointee(const std::shared_ptr<Type> &ty, int depth) const
-{
-    if (!ty || depth > 4)
-        return nullptr;
-    if (auto ref = std::dynamic_pointer_cast<ReferenceType>(ty))
-        return ref->getBaseType();
-    auto ct = std::dynamic_pointer_cast<CustomType>(ty);
-    if (!ct)
-        return nullptr;
-    for (const auto &field : ct->getFields())
-        if (auto pointee = carriedPointee(field.type, depth + 1))
-            return pointee;
-    return nullptr;
+    return anyComponent(ty, [](const auto &component)
+        {
+            const auto ref = std::dynamic_pointer_cast<ReferenceType>(component);
+            return ref && ref->isMutableRef(); });
 }
 
 bool FunctionChecker::referencesFlowInto(const std::shared_ptr<Type> &dst, const std::shared_ptr<Type> &src) const
 {
-    std::shared_ptr<Type> dstPointee = carriedPointee(dst);
-    std::shared_ptr<Type> srcPointee = carriedPointee(src);
-    return dstPointee && srcPointee && dstPointee->equals(srcPointee);
+    return anyComponent(src, [&](const auto &component)
+        {
+            const auto ref = std::dynamic_pointer_cast<ReferenceType>(component);
+            return ref && carriesReferenceTo(dst, ref->getBaseType()); });
 }
 
 void FunctionChecker::collectCallResultBorrow(size_t blockIndex, size_t stmtIndex, const MIRStmtCall &call)

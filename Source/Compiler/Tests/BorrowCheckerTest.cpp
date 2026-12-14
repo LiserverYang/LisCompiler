@@ -319,6 +319,15 @@ TEST_F(BorrowCheckerTest, ReturnedReferenceKeepsParameterBorrowed)
              " fn f(h: &mut H) -> i32 { let r = get(h); let old = *r; h.n = 4; ret old; }");
 }
 
+TEST_F(BorrowCheckerTest, DeepCarrierCannotHideEscapingReference)
+{
+    const std::string types = "struct A { pub r: &i32 } struct B { pub a: A } struct C { pub b: B }"
+                              " struct D { pub c: C } struct E { pub d: D }";
+    expectError(types + " fn f() -> E { let x = 1; ret E { d: D { c: C { b: B { a: A { r: &x } } } } }; }",
+        "does not live long enough");
+    expectOk(types + " fn f(x: &i32) -> E { ret E { d: D { c: C { b: B { a: A { r: x } } } } }; }");
+}
+
 // ── P2 regression: SelfType interning must not drop receiver mutability ───────
 // createSelf was keyed by trait name only, so a trait mixing `&self` and
 // `&mut self` shared ONE SelfType: the `&mut self` method's receiver lost its
