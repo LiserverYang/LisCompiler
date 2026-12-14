@@ -929,7 +929,7 @@ void LLVMIRBuilder::lowerCall(FunctionState &fs,
         for (const auto &p : indirectTy->getParams())
             paramTys.push_back(toLLVMType(p));
         llvm::FunctionType *fty = llvm::FunctionType::get(
-            toLLVMType(indirectTy->getReturnType()), paramTys, /*isVarArg=*/false);
+            toLLVMType(indirectTy->getReturnType()), paramTys, indirectTy->isVarArg());
 
         llvm::Type *retTy = fty->getReturnType();
         bool isVoid = retTy->isVoidTy();

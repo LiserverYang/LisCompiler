@@ -492,7 +492,7 @@ std::shared_ptr<Type> TypeContext::substitute(
         for (const auto &p : ft->getParams())
             newParams.push_back(substitute(p, subst, strict));
         auto newRet = substitute(ft->getReturnType(), subst, strict);
-        return getFunction(std::move(newParams), newRet);
+        return getFunction(std::move(newParams), newRet, ft->isVarArg());
     }
     default:
         // Primitive / Trait / Self — pass through unchanged.

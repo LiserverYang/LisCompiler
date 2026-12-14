@@ -2823,6 +2823,42 @@ TEST_F(RuntimeTest, FfiMutRefWritesThrough)
         0);
 }
 
+TEST_F(RuntimeTest, FfiVariadicSignatureSurvivesGenericSubstitution)
+{
+    ffiForThisTest_ = true;
+    emitOptLevel_ = 0;
+    ASSERT_TRUE(compile(R"lis(
+        extern "C" fn snprintf(buf: &mut i8, n: i64, fmt: &i8, ...) -> i32;
+        fn format<T>(tag: T, value: i32) -> i32 {
+            #[i_know = "byte buffer"]
+            let mut buf: [i8; 32] = [(0 as i8); 32];
+            ret snprintf(&mut buf[0], 32 as i64, "%d", value);
+        }
+        fn main() -> i32 { ret format(true, 42); }
+    )lis"));
+
+    // Some ABIs pass these integers identically even with a lost ellipsis.
+    auto *declaration = lastCompile_->module->getFunction("snprintf");
+    ASSERT_NE(declaration, nullptr);
+    EXPECT_TRUE(declaration->isVarArg());
+    EXPECT_EQ(jitRun(), 2);
+}
+
+TEST_F(RuntimeTest, FfiIndirectCallPreservesVariadicTail)
+{
+    emitOptLevel_ = 0;
+    expectRunFfi(R"lis(
+        extern "C" fn snprintf(buf: &mut i8, n: i64, fmt: &i8, ...) -> i32;
+        fn main() -> i32 {
+            #[i_know = "byte buffer"]
+            let mut buf: [i8; 32] = [(0 as i8); 32];
+            let format = snprintf;
+            ret format(&mut buf[0], 32 as i64, "%d-%s", 42, "ok");
+        }
+    )lis",
+        5);
+}
+
 TEST_F(RuntimeTest, FfiVariadicSnprintf)
 {
     // A C VARIADIC declaration: the fixed prefix is type-checked, the tail goes
