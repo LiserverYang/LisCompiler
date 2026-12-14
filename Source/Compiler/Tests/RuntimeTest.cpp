@@ -85,6 +85,38 @@ TEST_F(RuntimeTest, CastI32ToCharAllowed)
 // lexer error trips the Parser gate which exit(1)s the whole test process. They
 // are covered by LexerTest.MalformedFloatExponent* instead.
 
+TEST_F(RuntimeTest, GenericStructInitializerCarriesConcreteFieldTypes)
+{
+    ASSERT_TRUE(compile(R"lis(
+        struct Wrap<T> { pub item: T }
+        fn wrap<T>(item: T) -> Wrap<T> { ret Wrap { item: item }; }
+        fn main() -> i32 { let wrapped = wrap(42); ret wrapped.item; }
+    )lis"));
+    size_t checked = 0;
+    for (const auto &function : lastCompile_->mirProgram->functions)
+    {
+        if (!function->name.starts_with("wrap_Mono_"))
+            continue;
+        for (const auto &block : function->body.blocks)
+            for (const auto &statement : block.stmts)
+            {
+                const auto *write = std::get_if<MIRStmtAssign>(&statement);
+                const auto *init = write ? std::get_if<MIRRValueStructInit>(&write->rhs) : nullptr;
+                if (!init)
+                    continue;
+                ASSERT_EQ(init->fields.size(), 1u);
+                const auto &operand = init->fields.front().second;
+                const auto *move = std::get_if<MIRMove>(&operand);
+                const auto &place = move ? move->place : std::get<MIRCopy>(operand).place;
+                ASSERT_TRUE(place.type);
+                EXPECT_TRUE(place.type->equals(function->body.locals.at(1).type));
+                ++checked;
+            }
+    }
+    EXPECT_EQ(checked, 1u);
+    EXPECT_EQ(jitRun(), 42);
+}
+
 TEST_F(RuntimeTest, IndirectCall)
 {
     // Function pointers (Step 6): `let fp = dbl; fp(21)`.

@@ -234,12 +234,20 @@ void MIRMonomorphization::rewriteRValue(MIRRValue &rvalue, std::unordered_map<st
         {
             rewriteOperand(arg.operand, replaceTable);
         }
-        else if constexpr (std::is_same_v<T, MIRRValueBinaryOp> || std::is_same_v<T, MIRRValueUnaryOp>)
+        else if constexpr (std::is_same_v<T, MIRRValueBinaryOp>)
         {
+            rewriteOperand(arg.left, replaceTable);
+            rewriteOperand(arg.right, replaceTable);
+            arg.type = replaceGenericType(arg.type, replaceTable);
+        }
+        else if constexpr (std::is_same_v<T, MIRRValueUnaryOp>)
+        {
+            rewriteOperand(arg.operand, replaceTable);
             arg.type = replaceGenericType(arg.type, replaceTable);
         }
         else if constexpr (std::is_same_v<T, MIRRValueCast>)
         {
+            rewriteOperand(arg.operand, replaceTable);
             arg.targetType = replaceGenericType(arg.targetType, replaceTable);
         }
         else if constexpr (std::is_same_v<T, MIRRValueRef>)
@@ -256,6 +264,8 @@ void MIRMonomorphization::rewriteRValue(MIRRValue &rvalue, std::unordered_map<st
 
             if (auto ct = std::dynamic_pointer_cast<CustomType>(arg.type))
                 arg.structName = ct->getName();
+            for (auto &field : arg.fields)
+                rewriteOperand(field.second, replaceTable);
         }
         else if constexpr (std::is_same_v<T, MIRRValueArrayInit>)
         {
@@ -568,6 +578,10 @@ void MIRMonomorphization::rewriteFunctionBody(MIRBody &body, std::unordered_map<
         {
             rewriteStatement(stmt, replaceTable);
         }
+        if (auto *branch = std::get_if<MIRTermBranch>(&block.terminator))
+            rewriteOperand(branch->cond, replaceTable);
+        else if (auto *ret = std::get_if<MIRTermReturn>(&block.terminator); ret && ret->value)
+            rewriteOperand(*ret->value, replaceTable);
     }
 }
 
