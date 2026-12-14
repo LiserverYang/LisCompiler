@@ -35,6 +35,36 @@ TEST_F(RuntimeTest, IntegerLiteralRejectsTruncation)
     expectCompileFail("fn main() -> i32 { let n: i64 = -9223372036854775809; ret 0; }", "E2016");
 }
 
+TEST_F(RuntimeTest, PropagatedErrorCannotReturnLocalBorrow)
+{
+    expectCompileFail(R"lis(
+        fn fail(x: &i32) -> Result<i32, &i32> { ret Result::Err(x); }
+        fn forward() -> Result<i32, &i32> {
+            let local = 5;
+            let value = fail(&local)?;
+            ret Result::Ok(value);
+        }
+        fn main() -> i32 { ret 0; }
+    )lis",
+        "E4007");
+}
+
+TEST_F(RuntimeTest, PropagatedErrorCanReturnCallerBorrow)
+{
+    expectRun(R"lis(
+        fn fail(x: &i32) -> Result<i32, &i32> { ret Result::Err(x); }
+        fn forward(p: &i32) -> Result<i32, &i32> {
+            let value = fail(p)?;
+            ret Result::Ok(value);
+        }
+        fn main() -> i32 {
+            let n = 42;
+            ret match forward(&n) { Ok(_) => 1, Err(p) => *p - 42 };
+        }
+    )lis",
+        0);
+}
+
 TEST_F(RuntimeTest, LocalReferenceRejectedWhenAnotherReturnIsSafe)
 {
     expectCompileFail(R"lis(

@@ -473,7 +473,7 @@ private:
     std::string returnedName(const MIROperand &op) const;
     /// Reject 'ret <reference into this frame>' and 'ret <struct with such a
     /// field>' (E4007).
-    void checkReturnedValue(const MIROperand &operand, const State &state);
+    void checkReturnedOrigins(const Origins &origins, const MIRPlace &place, const std::string &name);
     static bool isReferenceType(const std::shared_ptr<Type> &ty);
 
     /// Insert the borrows a statement creates, move them onto the destination of
@@ -762,10 +762,15 @@ void FunctionChecker::transferStmt(const MIRStatement &stmt, State &st, bool rep
             useRValue(as->rhs, st, report);
         if (tracksOrigins_ && carriesReference(as->lhs.type))
         {
-            if (report && as->lhs.base == PlaceBase::Local && as->lhs.index == 0 && as->lhs.projections.empty())
-                if (const auto *use = std::get_if<MIRRValueUse>(&as->rhs))
-                    checkReturnedValue(use->operand, st);
             auto origins = rvalueOrigins(as->rhs, st);
+            if (report && as->lhs.base == PlaceBase::Local && as->lhs.index == 0 && as->lhs.projections.empty())
+            {
+                // The error edge of `?` constructs Err directly in the return
+                // slot. Check its payload even though there is no RValueUse.
+                const auto *use = std::get_if<MIRRValueUse>(&as->rhs);
+                const auto *diag = use ? operandPlace(use->operand) : nullptr;
+                checkReturnedOrigins(allOrigins(origins), diag ? *diag : as->lhs, use ? returnedName(use->operand) : "this value");
+            }
             const auto destination = describePlace(as->lhs);
             if (report && !origins.empty() && (destination.isGlobal || (destination.throughDeref && derefIsReference(destination, as->lhs))))
                 logAt(as->lhs, "cannot store a non-static borrow in global storage or through a reference", E_BorrowDoesNotLiveLongEnough);
@@ -818,7 +823,8 @@ void FunctionChecker::transferTerm(const MIRTerminator &term, State &st, bool re
         {
             useOperand(*ret->value, st, report);
             if (report && tracksOrigins_)
-                checkReturnedValue(*ret->value, st);
+                if (const auto *place = operandPlace(*ret->value))
+                    checkReturnedOrigins(allOrigins(operandOrigins(*ret->value, st)), *place, returnedName(*ret->value));
         }
         return;
     }
@@ -2228,21 +2234,17 @@ std::string FunctionChecker::returnedName(const MIROperand &op) const
     return "this value";
 }
 
-void FunctionChecker::checkReturnedValue(const MIROperand &operand, const State &state)
+void FunctionChecker::checkReturnedOrigins(const Origins &origins, const MIRPlace &place, const std::string &name)
 {
-    const auto *place = operandPlace(operand);
-    if (!place)
-        return;
-    const auto origins = allOrigins(operandOrigins(operand, state));
     if (origins.contains(LocalOrigin))
     {
-        logAt(*place, "cannot return '" + returnedName(operand) + "': its reference does not live long enough (it points into this function's stack frame)", E_BorrowDoesNotLiveLongEnough);
+        logAt(place, "cannot return '" + name + "': its reference does not live long enough (it points into this function's stack frame)", E_BorrowDoesNotLiveLongEnough);
         return;
     }
     for (size_t origin : origins)
         if (returnParameter_ < 0 || origin != static_cast<size_t>(returnParameter_) + 1)
         {
-            logAt(*place, "cannot prove the source of the returned borrow: return static storage or a borrow from the receiver or sole borrowed parameter", E_BorrowDoesNotLiveLongEnough);
+            logAt(place, "cannot prove the source of the returned borrow: return static storage or a borrow from the receiver or sole borrowed parameter", E_BorrowDoesNotLiveLongEnough);
             return;
         }
 }

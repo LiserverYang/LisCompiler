@@ -2335,6 +2335,8 @@ MIRPlace MIRBuilder::buildTry(HIRTry *node)
         fields.emplace_back(errSlot, placeToOperand(std::move(payload)));
 
         MIRPlace ret0{.base = PlaceBase::Local, .index = 0, .name = "_0", .projections = {}, .type = body_->returnType};
+        ret0.pos = node->position;
+        ret0.length = node->length;
         emitAssign(ret0, MIRRValueStructInit{
                              .structName = resultTy->getName(),
                              .fields = std::move(fields),
