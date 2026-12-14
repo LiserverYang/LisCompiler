@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <deque>
 #include <map>
 #include <set>
 #include <string>
@@ -118,7 +119,17 @@ struct LocalState
     std::vector<MovePath> dropped;
 };
 
-using Origins = std::set<size_t>;
+// Parameters are numbered as in MIR (1..argCount). A by-value carrier
+// can contain several independent references, one per input field path.
+struct Origin
+{
+    size_t parameter;
+    MovePath field;
+    auto operator<=>(const Origin &) const = default;
+};
+const Origin LocalOrigin{SIZE_MAX, {}};
+const Origin UnknownOrigin{SIZE_MAX - 1, {}};
+using Origins = std::set<Origin>;
 // Paths are relative to a carrier. The empty path is a direct reference or
 // an opaque result whose fields cannot be distinguished at this call site.
 using FieldOrigins = std::map<MovePath, Origins>;
@@ -147,8 +158,9 @@ FieldOrigins opaqueOrigins(Origins origins)
         return {};
     return {{{}, std::move(origins)}};
 }
-constexpr size_t LocalOrigin = SIZE_MAX;
-constexpr size_t UnknownOrigin = SIZE_MAX - 1;
+// An entry with no dependencies is distinct from a missing body. The former
+// returns only static storage, empty payloads, or never returns normally.
+using Summaries = std::unordered_map<std::string, FieldOrigins>;
 
 struct State
 {
@@ -315,24 +327,29 @@ struct BorrowRecord
     size_t holder = 0;        // the local that stores the reference VALUE
     size_t parent = SIZE_MAX; // the pointer this one was reborrowed through
     bool twoPhase = false;    // a call receiver / reference argument
+    MovePath resultPath;      // field holding a loan created by a call
 };
 
 class FunctionChecker
 {
 public:
-    using Functions = std::unordered_map<std::string, const MIRFunction *>;
-    FunctionChecker(Context *ctx, const MIRFunction &fn, const Functions &functions)
-        : context_(ctx), fn_(fn), body_(fn.body), functions_(functions) {}
+    FunctionChecker(Context *ctx, const MIRFunction &fn, const Summaries &summaries)
+        : context_(ctx), fn_(fn), body_(fn.body), summaries_(summaries) {}
 
     void run();
+    static Summaries inferSummaries(Context *context, const MIRProgram &program);
 
 private:
     Context *context_;
     const MIRFunction &fn_;
     const MIRBody &body_;
-    const Functions &functions_;
+    const Summaries &summaries_;
     bool tracksOrigins_ = false;
-    int returnParameter_ = -1;
+
+    FieldOrigins inferReturnOrigins() const;
+    FieldOrigins callSummary(const MIRStmtCall &call) const;
+    void seedParameter(State &state, size_t index) const;
+    static bool mayCarryBorrow(const std::shared_ptr<Type> &type);
 
     std::vector<std::vector<size_t>> preds_;
     std::vector<State> in_;
@@ -483,37 +500,15 @@ private:
     /// The whole local a statement copies/moves its value FROM (SIZE_MAX when the
     /// statement is not a plain reference copy).
     size_t copySourceOf(const MIRStatement &stmt) const;
-    /// Does a value of this type carry a reference TO `pointee` (directly, or in
-    /// a struct field, recursively)? This is the precise question for a CARRIER
-    /// assignment: `__it = call iter(__src)` returns a VecIter whose
-    /// `src: &Vec<T>` has the same pointee as the borrowed place, so the borrow
-    /// follows into the iterator (and the loop over it keeps the source
-    /// borrowed). A destination that merely holds SOME reference does not carry
-    /// THIS borrow — matching on the pointee is what keeps it from being
-    /// over-eager (an earlier 'carries any reference' version regressed 5 cases).
-    bool carriesReferenceTo(const std::shared_ptr<Type> &ty, const std::shared_ptr<Type> &pointee) const;
-    /// ... and does it carry a reference at all? A cheap pre-filter for the above.
     bool carriesReference(const std::shared_ptr<Type> &ty) const;
 
     // ── the borrow a CALL RESULT holds ──────────────────────────────────────
     /// The type of an operand: a constant's, a whole local's, or the type a
     /// projection chain denotes. Null when MIR does not carry it.
     std::shared_ptr<Type> typeOfOperand(const MIROperand &op) const;
-    /// Which ARGUMENT a call's result borrows from, by Rust's lifetime-elision
-    /// rule: the only reference parameter, or the first one when there are
-    /// several (a method's receiver). -1 = the signature does not say, and the
-    /// call is left untracked (exactly the pre-existing behaviour).
-    int provenanceArgOf(const MIRStmtCall &call) const;
-    int provenanceParameter(const std::vector<std::shared_ptr<Type>> &params, bool hasReceiver) const;
     /// The mutability of the reference a value CARRIES: `Option<&mut V>` is a
     /// MUTABLE borrow even though the outer type is an enum, not a reference.
     bool carriedReferenceIsMut(const std::shared_ptr<Type> &ty) const;
-    /// Does the reference carried by `src` flow into `dst`? A by-value carrier
-    /// MOVES the borrow (`o: Option<&V>` moved into `unwrap(): &V`), so the
-    /// holder has to follow or the borrow ends at the move.
-    bool referencesFlowInto(const std::shared_ptr<Type> &dst, const std::shared_ptr<Type> &src) const;
-    /// Make the destination of a reference-returning call the holder of the
-    /// borrow it derives from (see the definition for the four conditions).
     void collectCallResultBorrow(size_t blockIndex, size_t stmtIndex, const MIRStmtCall &call);
     std::string borrowName(const MIRPlace &place) const;
 };
@@ -563,8 +558,8 @@ State FunctionChecker::entryState() const
         // slot; a 'let x;' binding starts UNASSIGNED (that is the whole point of
         // the definite-assignment analysis).
         st.locals[i].maybeInit = (loc.isArg || i == 0);
-        if (tracksOrigins_ && loc.isArg && carriesReference(loc.type))
-            st.origins[i][{}].insert(i);
+        if (tracksOrigins_ && loc.isArg)
+            seedParameter(st, i);
     }
     return st;
 }
@@ -636,14 +631,6 @@ void FunctionChecker::run()
                 const auto destination = describePlace(assign->lhs);
                 tracksOrigins_ |= destination.isGlobal || destination.throughDeref;
             }
-    if (tracksOrigins_)
-    {
-        std::vector<std::shared_ptr<Type>> params;
-        for (size_t i = 1; i <= body_.argCount; ++i)
-            params.push_back(body_.locals[i].type);
-        returnParameter_ = provenanceParameter(params, fn_.isMethod && !fn_.isStatic);
-    }
-
     in_.assign(blockCount, topState());
     out_.assign(blockCount, topState());
     const State entry = entryState();
@@ -1243,26 +1230,13 @@ bool FunctionChecker::carriesReference(const std::shared_ptr<Type> &ty) const
     return anyComponent(ty, isReferenceType);
 }
 
-bool FunctionChecker::carriesReferenceTo(const std::shared_ptr<Type> &ty, const std::shared_ptr<Type> &pointee) const
+bool FunctionChecker::mayCarryBorrow(const std::shared_ptr<Type> &type)
 {
-    return pointee && anyComponent(ty, [&](const auto &component)
-               {
-            const auto ref = std::dynamic_pointer_cast<ReferenceType>(component);
-            return ref && ref->getBaseType() && ref->getBaseType()->equals(pointee); });
+    // Generic bodies are checked before substitution. A T passed by value
+    // can transport a borrow even when the type argument is not yet known.
+    return anyComponent(type, [](const auto &part)
+        { return isReferenceType(part) || (part && part->getKind() == Type::Kind::GenericParam); });
 }
-
-// ─── the borrow a CALL RESULT holds ─────────────────────────────────────────
-//
-// `let r = v.at_ref(0);` used to leave NOTHING behind. The receiver is a
-// temporary reborrow that ends with the statement, and the carrier transfer in
-// settleBorrows matches on the pointee TYPE -- `&i32` against the borrowed
-// `Vec<i32>` never matches, which is why only the `iter()` shape (whose
-// `VecIter.src: &Vec<T>` happens to name the borrowed type) was covered. So
-// `v.push(1)` afterwards compiled and `*r` read freed memory.
-//
-// The signature already says where the reference comes from (elision), and MIR
-// has linearized the receiver into a temporary that HOLDS the borrow of `v`, so
-// the result's binding can simply become the holder of that same borrow.
 
 std::shared_ptr<Type> FunctionChecker::typeOfOperand(const MIROperand &op) const
 {
@@ -1272,37 +1246,9 @@ std::shared_ptr<Type> FunctionChecker::typeOfOperand(const MIROperand &op) const
     if (!place)
         return nullptr;
     const PlaceInfo info = describePlace(*place);
-    if (!info.isLocal || info.root >= body_.locals.size())
-        return nullptr;
-    if (!info.throughDeref && info.path.empty())
-        return body_.locals[info.root].type;
-    return typeAfter(body_.locals[info.root].type, *place, place->projections.size());
-}
-
-int FunctionChecker::provenanceArgOf(const MIRStmtCall &call) const
-{
-    auto sig = std::dynamic_pointer_cast<FunctionType>(typeOfOperand(call.callee));
-    if (!sig)
-        return -1;
-    const auto callee = functions_.find(call.funcName);
-    const bool hasReceiver = !call.isIndirect && callee != functions_.end() && callee->second->isMethod && !callee->second->isStatic;
-    return provenanceParameter(sig->getParams(), hasReceiver);
-}
-
-int FunctionChecker::provenanceParameter(const std::vector<std::shared_ptr<Type>> &params, bool hasReceiver) const
-{
-    if (hasReceiver && !params.empty() && carriesReference(params.front()))
-        return 0;
-    int onlyRef = -1;
-    for (size_t i = 0; i < params.size(); ++i)
-    {
-        if (!carriesReference(params[i]))
-            continue;
-        if (onlyRef >= 0)
-            return -1;
-        onlyRef = static_cast<int>(i);
-    }
-    return onlyRef;
+    if (!info.isLocal || info.root >= body_.locals.size() || !place->projections.empty())
+        return place->type;
+    return body_.locals[info.root].type;
 }
 
 bool FunctionChecker::carriedReferenceIsMut(const std::shared_ptr<Type> &ty) const
@@ -1313,19 +1259,11 @@ bool FunctionChecker::carriedReferenceIsMut(const std::shared_ptr<Type> &ty) con
             return ref && ref->isMutableRef(); });
 }
 
-bool FunctionChecker::referencesFlowInto(const std::shared_ptr<Type> &dst, const std::shared_ptr<Type> &src) const
-{
-    return anyComponent(src, [&](const auto &component)
-        {
-            const auto ref = std::dynamic_pointer_cast<ReferenceType>(component);
-            return ref && carriesReferenceTo(dst, ref->getBaseType()); });
-}
-
 void FunctionChecker::collectCallResultBorrow(size_t blockIndex, size_t stmtIndex, const MIRStmtCall &call)
 {
-    // A C function's pointer lifetime is the caller's business, and a RAW pointer
-    // is not a borrow at all (`__deref_mut` returns `&mut T` from a `*mut T`).
-    if (call.isExtern || !call.dest.has_value())
+    // Foreign functions have no Lis body. The trusted raw-pointer bridge
+    // has its own storage contract, not a reference argument.
+    if (call.isExtern || !call.dest || (!call.isIndirect && classifyBuiltin(call.funcName) == BuiltinCategory::Ptr))
         return;
 
     // Only a whole local can hold a tracked reference value.
@@ -1336,56 +1274,59 @@ void FunctionChecker::collectCallResultBorrow(size_t blockIndex, size_t stmtInde
     if (!carriesReference(destType))
         return;
 
-    const int argIdx = provenanceArgOf(call);
-    if (argIdx < 0 || static_cast<size_t>(argIdx) >= call.args.size())
-        return;
-    const MIRPlace *argPlace = operandPlace(call.args[argIdx]);
-    if (!argPlace)
-        return;
-
-    // What the result borrows. The argument is normally a reference temporary
-    // (`_11 = &v`) whose resolved target names `v`; a projected argument
-    // (`holder.r`) is its own place. For an incoming reference with no local
-    // creator, use the parameter's pointee as a symbolic target.
-    MIRPlace target;
-    bool haveTarget = false;
-    const PlaceInfo argInfo = describePlace(*argPlace);
-    if (argInfo.isLocal && !argInfo.throughDeref && argInfo.path.empty())
+    std::vector<size_t> ids;
+    for (const auto &[output, sources] : callSummary(call))
     {
-        auto resolved = refLocalTarget_.find(argInfo.root);
-        auto held = holderBorrow_.find(argInfo.root);
-        if (resolved != refLocalTarget_.end())
+        auto outputType = destType;
+        for (const auto &field : output)
         {
-            target = resolved->second; // `_t = &v`, `_t = &(*self).links`
-            haveTarget = true;
+            const auto *custom = dynamic_cast<const CustomType *>(outputType.get());
+            if (!custom)
+                break;
+            const auto &fields = custom->getFields();
+            const auto it = std::find(fields.begin(), fields.end(), field);
+            if (it == fields.end())
+                break;
+            outputType = it->type;
         }
-        else if (held != holderBorrow_.end())
+        if (!carriesReference(outputType))
+            continue;
+        for (const auto &source : sources)
         {
-            target = borrows_[held->second].place; // a reference that came from elsewhere
-            haveTarget = true;
-        }
-        else if (body_.locals[argInfo.root].isArg)
-        {
-            if (auto ref = std::dynamic_pointer_cast<ReferenceType>(argPlace->type))
+            if (!source.parameter || source.parameter > call.args.size())
+                continue;
+            const auto *arg = operandPlace(call.args[source.parameter - 1]);
+            if (!arg || arg->base != PlaceBase::Local)
+                continue;
+
+            // By-value aggregates transfer their existing field loans below.
+            // A reference input can also lend part of its pointee, even when
+            // the input itself came from the caller and has no local loan.
+            const auto ref = std::dynamic_pointer_cast<ReferenceType>(arg->type);
+            if (!ref)
+                continue;
+            MIRPlace target = *arg;
+            target.projections.push_back(Projection{.kind = ProjectionKind::Deref});
+            target.type = ref->getBaseType();
+            if (arg->projections.empty())
             {
-                target = *argPlace;
-                target.projections.push_back(Projection{.kind = ProjectionKind::Deref});
-                target.type = ref->getBaseType();
-                haveTarget = true;
+                if (auto resolved = refLocalTarget_.find(arg->index); resolved != refLocalTarget_.end())
+                    target = resolved->second;
+                else if (const auto *held = referentOf(arg->index))
+                    target = *held;
+                else if (!body_.locals[arg->index].isArg)
+                    continue;
             }
+            auto id = addBorrow(target, dest.root, SIZE_MAX, carriedReferenceIsMut(outputType), false);
+            borrows_[id].resultPath = output;
+            ids.push_back(id);
         }
     }
-    else if (!argInfo.throughDeref)
-    {
-        target = *argPlace;
-        haveTarget = true;
-    }
-    if (!haveTarget)
-        return;
-
-    const std::vector<size_t> ids{addBorrow(target, dest.root, SIZE_MAX, carriedReferenceIsMut(destType), /*twoPhase=*/false)};
-    borrowSites_[{blockIndex, stmtIndex}] = ids;
-    holderBorrow_[dest.root] = ids.back();
+    // Only an unambiguous, direct reference has a single resolved referent.
+    if (ids.size() == 1 && isReferenceType(destType))
+        holderBorrow_[dest.root] = ids.front();
+    if (!ids.empty())
+        borrowSites_[{blockIndex, stmtIndex}] = std::move(ids);
 }
 
 std::vector<size_t> FunctionChecker::exemptionChain(size_t holder) const
@@ -2058,19 +1999,26 @@ void FunctionChecker::settleBorrows(size_t blockIndex, size_t stmtIndex, const M
         }
         else if (call)
         {
-            const int index = provenanceArgOf(*call);
-            if (index >= 0 && static_cast<size_t>(index) < call->args.size())
-            {
-                const auto &arg = call->args[index];
-                if (carriesReferenceTo(lhs->type, borrows_[id].place.type) || referencesFlowInto(lhs->type, typeOfOperand(arg)))
-                    carry(operandPlace(arg), dest.path, true);
-            }
+            for (const auto &[output, sources] : callSummary(*call))
+                for (const auto &source : sources)
+                {
+                    if (!source.parameter || source.parameter > call->args.size())
+                        continue;
+                    const auto *arg = operandPlace(call->args[source.parameter - 1]);
+                    if (!arg || arg->base != PlaceBase::Local || arg->index != holder.local)
+                        continue;
+                    auto from = describePlace(*arg);
+                    if (!from.throughDeref)
+                        from.path.insert(from.path.end(), source.field.begin(), source.field.end());
+                    if (pathsOverlap(from.path, holder.path))
+                        next.emplace(id, Holder{dest.root, output});
+                }
         }
     }
     if (creates)
         for (size_t id : site->second)
             if (live[borrows_[id].holder])
-                next.emplace(id, Holder{borrows_[id].holder, {}});
+                next.emplace(id, Holder{borrows_[id].holder, borrows_[id].resultPath});
     active.swap(next);
 }
 
@@ -2158,7 +2106,7 @@ FieldOrigins FunctionChecker::rvalueOrigins(const MIRRValue &value, const State 
     {
         FieldOrigins result;
         for (const auto &[name, field] : init->fields)
-            if (carriesReference(typeOfOperand(field)))
+            if (mayCarryBorrow(typeOfOperand(field)))
                 mergeOrigins(result, operandOrigins(field, state), {name});
         return result;
     }
@@ -2181,27 +2129,193 @@ void FunctionChecker::assignOrigins(const MIRPlace &place, FieldOrigins origins,
         state.origins.erase(info.root);
 }
 
+// Seed each reference leaf separately, so returning p.left does not imply
+// that the result also borrows p.right. Stop at references and raw pointers.
+void FunctionChecker::seedParameter(State &state, size_t index) const
+{
+    const auto &type = body_.locals[index].type;
+    if (!mayCarryBorrow(type))
+        return;
+    MovePath path;
+    std::unordered_set<const Type *> visiting;
+    auto walk = [&](auto &self, const std::shared_ptr<Type> &ty) -> void
+    {
+        if (!ty)
+            return;
+        if (isReferenceType(ty) || ty->getKind() == Type::Kind::GenericParam)
+        {
+            state.origins[index][path].insert(Origin{index, path});
+            return;
+        }
+        const auto *custom = dynamic_cast<const CustomType *>(ty.get());
+        if (!custom || !visiting.insert(custom).second)
+            return;
+        for (const auto &field : custom->getFields())
+        {
+            path.push_back(field.name);
+            self(self, field.type);
+            path.pop_back();
+        }
+        visiting.erase(custom);
+    };
+    walk(walk, type);
+}
+
+FieldOrigins FunctionChecker::callSummary(const MIRStmtCall &call) const
+{
+    if (call.isExtern)
+        return opaqueOrigins({UnknownOrigin});
+    if (!call.isIndirect)
+        if (auto it = summaries_.find(call.funcName); it != summaries_.end())
+            return it->second;
+
+    // A function value can refer to any compatible implementation, and a
+    // trait placeholder has no single body before monomorphization.
+    Origins possible;
+    for (size_t i = 0; i < call.args.size(); ++i)
+        if (mayCarryBorrow(typeOfOperand(call.args[i])))
+            possible.insert(Origin{i + 1, {}});
+    if (possible.empty())
+        possible.insert(UnknownOrigin);
+    return opaqueOrigins(std::move(possible));
+}
+
 void FunctionChecker::collectCallOrigins(const MIRStmtCall &call, State &state) const
 {
-    if (!call.dest || !carriesReference(call.dest->type))
+    if (!call.dest || !mayCarryBorrow(call.dest->type))
         return;
-
-    Origins origins{UnknownOrigin};
-    if (!call.isExtern)
+    FieldOrigins result;
+    if (!call.isExtern && !call.isIndirect && classifyBuiltin(call.funcName) == BuiltinCategory::Ptr && !call.args.empty())
     {
-        if (classifyBuiltin(call.funcName) == BuiltinCategory::Ptr && !call.args.empty())
-        {
-            // The compiler already restricts this bridge to the standard
-            // library. Its buffer belongs to the place holding the pointer.
-            if (const auto *pointer = operandPlace(call.args.front()))
-                origins = storageOrigins(*pointer, state);
-        }
-        else if (const auto arg = provenanceArgOf(call); arg >= 0 && static_cast<size_t>(arg) < call.args.size())
-            origins = allOrigins(operandOrigins(call.args[arg], state));
-        else if (!call.isIndirect && functions_.contains(call.funcName))
-            origins.clear(); // This declaration can return only static storage or an empty carrier.
+        // A trusted pointer bridge borrows the owner of the backing buffer.
+        const auto *pointer = operandPlace(call.args.front());
+        result = opaqueOrigins(pointer ? storageOrigins(*pointer, state) : Origins{UnknownOrigin});
     }
-    assignOrigins(*call.dest, opaqueOrigins(std::move(origins)), state);
+    else
+    {
+        for (const auto &[output, sources] : callSummary(call))
+            for (const auto &source : sources)
+            {
+                if (!source.parameter || source.parameter > call.args.size())
+                {
+                    result[output].insert(UnknownOrigin);
+                    continue;
+                }
+                const auto &arg = call.args[source.parameter - 1];
+                for (const auto &[path, origins] : operandOrigins(arg, state))
+                    if (pathsOverlap(source.field, path))
+                        result[output].insert(origins.begin(), origins.end());
+            }
+    }
+    assignOrigins(*call.dest, std::move(result), state);
+}
+
+// Run only the origin transfer here. No diagnostics or ownership checks are
+// issued while the summaries of recursive callees are still changing.
+FieldOrigins FunctionChecker::inferReturnOrigins() const
+{
+    std::vector<State> inputs(body_.blocks.size());
+    for (size_t i = 1; i <= body_.argCount; ++i)
+        seedParameter(inputs.front(), i);
+
+    FieldOrigins result;
+    std::deque<size_t> work{0};
+    std::vector<bool> reached(inputs.size()), queued(inputs.size());
+    reached[0] = queued[0] = true;
+    while (!work.empty())
+    {
+        const auto b = work.front();
+        work.pop_front();
+        queued[b] = false;
+        auto state = inputs[b];
+        const auto &block = body_.blocks[b];
+        for (const auto &statement : block.stmts)
+        {
+            if (const auto *write = std::get_if<MIRStmtAssign>(&statement))
+            {
+                if (mayCarryBorrow(write->lhs.type))
+                    assignOrigins(write->lhs, rvalueOrigins(write->rhs, state), state);
+            }
+            else if (const auto *call = std::get_if<MIRStmtCall>(&statement))
+                collectCallOrigins(*call, state);
+        }
+        if (const auto *ret = std::get_if<MIRTermReturn>(&block.terminator))
+        {
+            if (ret->value)
+                mergeOrigins(result, operandOrigins(*ret->value, state));
+            else if (auto it = state.origins.find(0); it != state.origins.end())
+                mergeOrigins(result, it->second);
+            continue;
+        }
+        if (const auto *call = std::get_if<MIRTermCall>(&block.terminator))
+            collectCallOrigins(call->call, state);
+        for (size_t next : successorsOf(b))
+        {
+            bool changed = !reached[next];
+            reached[next] = true;
+            for (const auto &[local, fields] : state.origins)
+                for (const auto &[path, origins] : fields)
+                {
+                    auto &into = inputs[next].origins[local][path];
+                    const auto before = into.size();
+                    into.insert(origins.begin(), origins.end());
+                    changed |= into.size() != before;
+                }
+            if (changed && !queued[next])
+            {
+                queued[next] = true;
+                work.push_back(next);
+            }
+        }
+    }
+    return result;
+}
+
+Summaries FunctionChecker::inferSummaries(Context *context, const MIRProgram &program)
+{
+    // All modules share the resolved MIR symbol space. Starting at the empty
+    // relation and adding dependencies gives the least fixed point, including
+    // mutual recursion. Only callers of a changed function need another pass.
+    Summaries summaries;
+    std::unordered_map<std::string, std::vector<const MIRFunction *>> callers;
+    std::deque<const MIRFunction *> work;
+    std::unordered_set<const MIRFunction *> queued;
+    for (const auto &fn : program.functions)
+    {
+        if (!fn || fn->body.blocks.empty() || !mayCarryBorrow(fn->body.returnType))
+            continue;
+        summaries.try_emplace(fn->name);
+        work.push_back(fn.get());
+        queued.insert(fn.get());
+        auto note = [&](const MIRStmtCall &call)
+        {
+            if (!call.isExtern && !call.isIndirect && call.dest && mayCarryBorrow(call.dest->type))
+                callers[call.funcName].push_back(fn.get());
+        };
+        for (const auto &block : fn->body.blocks)
+        {
+            for (const auto &statement : block.stmts)
+                if (const auto *call = std::get_if<MIRStmtCall>(&statement))
+                    note(*call);
+            if (const auto *term = std::get_if<MIRTermCall>(&block.terminator))
+                note(term->call);
+        }
+    }
+    while (!work.empty())
+    {
+        const auto *fn = work.front();
+        work.pop_front();
+        queued.erase(fn);
+        auto inferred = FunctionChecker(context, *fn, summaries).inferReturnOrigins();
+        auto &current = summaries.at(fn->name);
+        if (inferred == current)
+            continue;
+        current = std::move(inferred);
+        for (const auto *caller : callers[fn->name])
+            if (queued.insert(caller).second)
+                work.push_back(caller);
+    }
+    return summaries;
 }
 
 std::string FunctionChecker::returnedName(const MIROperand &op) const
@@ -2227,12 +2341,8 @@ void FunctionChecker::checkReturnedOrigins(const Origins &origins, const MIRPlac
         logAt(place, "cannot return '" + name + "': its reference does not live long enough (it points into this function's stack frame)", E_BorrowDoesNotLiveLongEnough);
         return;
     }
-    for (size_t origin : origins)
-        if (returnParameter_ < 0 || origin != static_cast<size_t>(returnParameter_) + 1)
-        {
-            logAt(place, "cannot prove the source of the returned borrow: return static storage or a borrow from the receiver or sole borrowed parameter", E_BorrowDoesNotLiveLongEnough);
-            return;
-        }
+    if (origins.contains(UnknownOrigin))
+        logAt(place, "cannot prove the source of the returned borrow", E_BorrowDoesNotLiveLongEnough);
 }
 
 } // namespace
@@ -2260,15 +2370,12 @@ void MIRBorrowCheck::check()
 
     mir::verify(*context->mirProgram, mir::VerificationStage::BeforeBorrowCheck);
 
-    FunctionChecker::Functions functions;
-    for (const auto &fn : context->mirProgram->functions)
-        if (fn)
-            functions.emplace(fn->name, fn.get());
+    const auto summaries = FunctionChecker::inferSummaries(context.get(), *context->mirProgram);
     for (const auto &fn : context->mirProgram->functions)
     {
         if (!fn)
             continue;
-        FunctionChecker checker(context.get(), *fn, functions);
+        FunctionChecker checker(context.get(), *fn, summaries);
         checker.run();
     }
 }

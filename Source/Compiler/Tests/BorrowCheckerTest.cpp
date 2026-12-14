@@ -328,6 +328,56 @@ TEST_F(BorrowCheckerTest, DeepCarrierCannotHideEscapingReference)
     expectOk(types + " fn f(x: &i32) -> E { ret E { d: D { c: C { b: B { a: A { r: x } } } } }; }");
 }
 
+TEST_F(BorrowCheckerTest, SummarySelectsOnlyReturnedParameter)
+{
+    const std::string second = "fn second(a: &i32, b: &i32) -> &i32 { ret b; }";
+    expectOk(second + " fn f(p: &i32) -> &i32 { let x = 0; ret second(&x, p); }");
+    expectError(second + " fn f(p: &i32) -> &i32 { let x = 0; ret second(p, &x); }", "E4007");
+    expectOk(second + " fn f() -> i32 { let mut x = 1; let y = 2; let r = second(&x, &y); x = 3; ret *r; }");
+    expectError(second + " fn f() -> i32 { let x = 1; let mut y = 2; let r = second(&x, &y); y = 3; ret *r; }", "E4003");
+}
+
+TEST_F(BorrowCheckerTest, SummaryTracksMethodReturningNonReceiver)
+{
+    const std::string method = "struct S { pub v: i32 } impl S { fn get(self: &S, x: &i32) -> &i32 { ret x; } }";
+    expectOk(method + " fn f(x: &i32) -> &i32 { let s = S { v: 0 }; ret s.get(x); }");
+    expectError(method + " fn f(s: &S) -> &i32 { let x = 1; ret s.get(&x); }", "E4007");
+}
+
+TEST_F(BorrowCheckerTest, SummaryComposesInputAndOutputFieldPaths)
+{
+    const std::string funcs = "struct Pair { pub a: &i32, pub b: &i32 }"
+                              " fn flip(p: Pair) -> Pair { ret Pair { a: p.b, b: p.a }; }"
+                              " fn make(a: &i32, b: &i32) -> Pair { ret Pair { a: a, b: b }; }";
+    expectOk(funcs + " fn f(p: &i32) -> &i32 { let x = 1; ret flip(make(&x, p)).a; }");
+    expectError(funcs + " fn f(p: &i32) -> &i32 { let x = 1; ret flip(make(&x, p)).b; }", "E4007");
+    expectOk(funcs + " fn f() -> i32 { let mut x = 1; let y = 2; let r = flip(make(&x, &y)).a; x = 2; ret *r; }");
+    expectError(funcs + " fn f() -> i32 { let mut x = 1; let y = 2; let r = flip(make(&x, &y)).b; x = 2; ret *r; }", "E4003");
+}
+
+TEST_F(BorrowCheckerTest, SummaryUnionsAllReturnPaths)
+{
+    const std::string choose = "fn pick(a: &i32, b: &i32, flag: bool) -> &i32 { if flag { ret a; } ret b; }";
+    expectError(choose + " fn f(p: &i32, b: bool) -> &i32 { let x = 1; ret pick(p, &x, b); }", "E4007");
+    expectError(choose + " fn f(p: &i32, b: bool) -> &i32 { let x = 1; ret pick(&x, p, b); }", "E4007");
+    expectError(choose + " fn f(b: bool) -> i32 { let mut x = 1; let y = 2; let r = pick(&x, &y, b); x = 3; ret *r; }", "E4003");
+}
+
+TEST_F(BorrowCheckerTest, SummaryDistinguishesStaticFromUnknown)
+{
+    expectOk("let G = 1; fn fixed(x: &i32) -> &i32 { ret &G; }"
+             " fn f() -> &i32 { let x = 2; ret fixed(&x); }");
+    expectError("fn f(cb: fn(&i32, &i32) -> &i32, p: &i32) -> &i32 { let x = 2; ret cb(&x, p); }", "E4007");
+}
+
+TEST_F(BorrowCheckerTest, SummaryConvergesAcrossMutualRecursion)
+{
+    const std::string funcs = "fn a(x: &i32, y: &i32, n: i32) -> &i32 { ret b(y, x, n); }"
+                              " fn b(x: &i32, y: &i32, n: i32) -> &i32 { if n == 0 { ret x; } ret a(y, x, n - 1); }";
+    expectOk(funcs + " fn f(p: &i32) -> &i32 { let x = 0; ret a(&x, p, 1); }");
+    expectError(funcs + " fn f(p: &i32) -> &i32 { let x = 0; ret a(p, &x, 1); }", "E4007");
+}
+
 // ── P2 regression: SelfType interning must not drop receiver mutability ───────
 // createSelf was keyed by trait name only, so a trait mixing `&self` and
 // `&mut self` shared ONE SelfType: the `&mut self` method's receiver lost its
@@ -685,9 +735,8 @@ TEST_F(BorrowCheckerTest, BranchJoinRetainsPossibleLocalBorrow)
 
 TEST_F(BorrowCheckerTest, ReturnedBorrowMustMatchCallContract)
 {
-    expectError("fn choose(a: &i32, b: &i32) -> &i32 { ret b; }", "cannot prove the source");
-    expectError("struct S { pub v: i32 } impl S { fn get(self: &S, other: &i32) -> &i32 { ret other; } }",
-        "cannot prove the source");
+    expectOk("fn choose(a: &i32, b: &i32) -> &i32 { ret b; }");
+    expectOk("struct S { pub v: i32 } impl S { fn get(self: &S, other: &i32) -> &i32 { ret other; } }");
     expectOk("struct S { pub v: i32 } impl S { fn get(self: &S, other: &i32) -> &i32 { ret &self.v; } }");
     expectError("fn id(p: &i32) -> &i32 { ret p; } fn f() -> &i32 { let local = 1; ret id(&local); }",
         "does not live long enough");

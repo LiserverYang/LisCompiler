@@ -248,6 +248,45 @@ class MIRPipelineTest : public RuntimeTest, public ::testing::WithParamInterface
 {
 };
 
+TEST_P(MIRPipelineTest, CrossModuleBorrowSummaryFollowsSelectedInput)
+{
+    emitOptLevel_ = GetParam();
+    ASSERT_TRUE(compileMulti(R"lis(
+        impt relay { forward };
+        fn choose(p: &i32) -> &i32 {
+            let local = 7;
+            ret forward(&local, p);
+        }
+        fn main() -> i32 {
+            let n = 42;
+            ret *choose(&n) - 42;
+        }
+    )lis",
+        {{"relay", R"lis(
+            impt source { second };
+            fn forward(x: &i32, y: &i32) -> &i32 { ret second(x, y); }
+        )lis"},
+            {"source", "fn second(x: &i32, y: &i32) -> &i32 { ret y; }"}}));
+    EXPECT_EQ(linkAndRun(), 0);
+}
+
+TEST_F(RuntimeTest, CrossModuleBorrowSummaryDiagnosesEscapingArgument)
+{
+    std::string diagnostic;
+    EXPECT_FALSE(compileMulti(R"lis(
+        impt source { second };
+        fn bad(p: &i32) -> &i32 {
+            let local = 1;
+            ret second(p, &local);
+        }
+        fn main() -> i32 { ret 0; }
+    )lis",
+        {{"source", "fn second(x: &i32, y: &i32) -> &i32 { ret y; }"}},
+        &diagnostic));
+    EXPECT_NE(diagnostic.find("E4007"), std::string::npos) << diagnostic;
+    EXPECT_NE(diagnostic.find("second(p, &local)"), std::string::npos) << diagnostic;
+}
+
 TEST_P(MIRPipelineTest, GenericCallbackPreservesIndirectCallsAcrossInstances)
 {
     emitOptLevel_ = GetParam();
