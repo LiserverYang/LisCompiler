@@ -5,6 +5,16 @@
 
 #include "RuntimeTestFixture.hpp"
 
+TEST_F(RuntimeTest, DiscardCannotInvalidateLiveSharedReference)
+{
+    expectCompileFail("struct H { pub n: i32 } fn main() -> i32 { let h = H { n: 1 };"
+                      " let r = &h.n; h; ret *r; }",
+        "E4004");
+    expectRun("struct H { pub n: i32 } fn main() -> i32 { let h = H { n: 1 };"
+              " let r = &h.n; let n = *r; h; ret n; }",
+        1);
+}
+
 TEST_F(RuntimeTest, CallResultsSupportFieldAndMethodSuffixes)
 {
     expectRun(R"lis(

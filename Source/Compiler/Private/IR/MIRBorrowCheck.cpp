@@ -792,7 +792,9 @@ void FunctionChecker::transferStmt(const MIRStatement &stmt, State &st, bool rep
     }
     if (auto *drop = std::get_if<MIRStmtDrop>(&stmt))
     {
-        checkAccess(drop->place, AccessKind::Read);
+        // A discard consumes the value even when no destructor runs. An
+        // overwrite has its own write check on the subsequent assignment.
+        checkAccess(drop->place, drop->isOverwrite ? AccessKind::Read : AccessKind::Move);
         // A drop RELEASES the value, so the place is moved out afterwards: that
         // is what makes a DISCARDED expression statement (`d;`) a move —
         // `d; let e = d;` must report use-after-move.
